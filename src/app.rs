@@ -3,6 +3,7 @@
 mod keys;
 mod view;
 
+use crate::update;
 use crate::model::{self, Block, Kind, Page, Workspace, TYPES, char_len, char_to_byte};
 use eframe::egui;
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
@@ -215,11 +216,13 @@ pub struct App {
     toast: Option<(String, Instant)>,
     title_sent: String,
     theme_set: Option<String>,
+    updater: crate::update::Updater,
     frame: u64,
 }
 
 impl App {
     pub fn new(ctx: egui::Context, ws: Workspace, path: PathBuf) -> Self {
+        let updater = update::Updater::start(ctx.clone());
         App {
             ctx,
             ws,
@@ -240,6 +243,7 @@ impl App {
             toast: None,
             title_sent: String::new(),
             theme_set: None,
+            updater,
             frame: 0,
         }
     }

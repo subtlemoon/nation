@@ -2,6 +2,7 @@
 
 mod app;
 mod model;
+mod update;
 
 use eframe::egui;
 use std::sync::Arc;
@@ -61,7 +62,19 @@ fn single_instance(dir: &std::path::Path) -> Option<std::fs::File> {
     std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("nation.lock")).ok()
 }
 
+/// Match the AppUserModelID the installer puts on the Start menu shortcut, so Windows treats the
+/// window and the shortcut as the same app (taskbar grouping, pinning, jump lists).
+#[cfg(windows)]
+fn set_app_id() {
+    let id: Vec<u16> = "com.subtlemoon.nation".encode_utf16().chain(Some(0)).collect();
+    unsafe { windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(id.as_ptr()) };
+}
+
+#[cfg(not(windows))]
+fn set_app_id() {}
+
 fn main() -> eframe::Result {
+    set_app_id();
     let dir = model::data_dir();
     let _ = std::fs::create_dir_all(&dir);
     let Some(_lock) = single_instance(&dir) else {
@@ -75,7 +88,9 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Nation")
             .with_inner_size([1200.0, 800.0])
-            .with_min_inner_size([480.0, 360.0]),
+            .with_min_inner_size([480.0, 360.0])
+            .with_app_id("com.subtlemoon.nation")
+            .with_icon(egui::IconData { rgba: include_bytes!("../icons/icon-64.rgba").to_vec(), width: 64, height: 64 }),
         ..Default::default()
     };
     eframe::run_native(

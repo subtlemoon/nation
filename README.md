@@ -16,8 +16,23 @@ Idle CPU is ~0%: the window only redraws when you type, click or move the mouse.
 
 ## Download
 
-Grab `nation-windows-x64.exe` from the [latest release](https://github.com/subtlemoon/nation/releases/latest) and run it.
-No installer needed.
+Get **`nation_<version>_x64-setup.exe`** from the [latest release](https://github.com/subtlemoon/nation/releases/latest)
+and run it. It installs for your user only (no admin prompt) into `%LOCALAPPDATA%\Nation`, adds Nation to the
+Start menu (and the desktop, if you tick the box), and shows up in **Settings → Apps**, where you can
+uninstall it. Uninstalling never deletes your notes.
+
+Prefer not to install? `nation-windows-x64.exe` on the same page runs as-is.
+
+### Updates
+
+Installed copies keep themselves up to date from GitHub Releases. Shortly after launch, and every
+6 hours while open, Nation checks for a newer release, downloads its installer in the background and
+verifies it against the size and SHA-256 checksum GitHub publishes. When it's ready, a
+**Restart to update** button appears at the bottom of the sidebar. It saves your work, installs the
+update (no new shortcuts; settings and notes untouched) and reopens Nation. The current version and a
+*Check for updates* button are always at the bottom of the sidebar.
+
+The portable exe can't replace itself, so it just tells you when a new version is out.
 
 ## Features
 
@@ -63,12 +78,25 @@ cargo build --release
 # -> target/release/nation.exe
 ```
 
-To publish a new version, bump `version` in `Cargo.toml`, then push a tag — GitHub Actions builds the `.exe`
-and attaches it to a release:
+To build the installer, install [cargo-packager](https://github.com/crabnebula-dev/cargo-packager)
+(`cargo install cargo-packager --version 0.11.8 --locked`) and run:
 
 ```sh
-git tag v0.2.0 && git push origin v0.2.0
+cargo packager --release
+# -> target/packages/nation_<version>_x64-setup.exe
 ```
+
+### Releasing
+
+Bump `version` in `Cargo.toml`, commit, then push a matching tag. GitHub Actions builds the installer and
+the portable exe and publishes the release; installed copies pick it up automatically.
+
+```sh
+git tag v0.4.0 && git push origin v0.4.0
+```
+
+The workflow refuses to publish if the tag and the `Cargo.toml` version differ, because installed copies
+compare the two to decide whether to update.
 
 ## How it's made
 
@@ -76,6 +104,10 @@ git tag v0.2.0 && git push origin v0.2.0
 - `src/app.rs` — app state and page/block operations.
 - `src/app/keys.rs` — editor keys (Enter splits a block, Backspace merges, arrows move between blocks…).
 - `src/app/view.rs` — drawing: sidebar, page, blocks, menus, search and trash.
+- `src/update.rs` — the GitHub Releases updater.
+- `installer/installer.nsi` — cargo-packager's NSIS template, changed to put the shortcut directly in the
+  Start menu instead of a sub-folder.
+- `icons/` — the app icon; `build.rs` embeds it and the version info into the exe.
 
 Why it's light:
 

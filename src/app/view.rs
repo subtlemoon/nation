@@ -99,6 +99,10 @@ fn make_job(text: &str, b: &Base, show_markers: bool) -> LayoutJob {
     job
 }
 
+pub(super) fn open_url_pub(url: &str) {
+    open_url(url)
+}
+
 fn open_url(url: &str) {
     if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:")) {
         return;
@@ -438,6 +442,7 @@ impl App {
                     self.apply(a);
                 }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    self.update_row(ui, p);
                     let t = self.ws.settings.theme.clone().unwrap_or_else(|| "system".into());
                     let label = format!("◐  Theme: {}{}", t[..1].to_uppercase(), &t[1..]);
                     if row_button(ui, p, &label, "").clicked() {
@@ -454,6 +459,54 @@ impl App {
                     }
                 });
             });
+    }
+
+    // ---- updates -------------------------------------------------------------------------------
+
+    /// Bottom of the sidebar: the version, update status, and the button to install an update.
+    fn update_row(&mut self, ui: &mut Ui, p: &Pal) {
+        let ver = update::current_version();
+        match self.updater.status() {
+            update::Status::Ready { version, .. } => {
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+                ui.painter().rect_filled(rect.shrink2(vec2(2.0, 2.0)), 6.0, if resp.hovered() { p.accent } else { p.accent.gamma_multiply(0.85) });
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, format!("⬆  Restart to update to {version}"), bold(13.0), Color32::WHITE);
+                if resp.on_hover_text("Saves your work, installs the update and reopens Nation").clicked() {
+                    self.install_update();
+                }
+            }
+            update::Status::Available { version, page } => {
+                if row_button(ui, p, &format!("⬆  Nation {version} available"), "Download").clicked() {
+                    super::view::open_url_pub(&page);
+                }
+            }
+            status => {
+                let right = match &status {
+                    update::Status::Checking => "Checking…".to_string(),
+                    update::Status::Downloading { version } => format!("Downloading {version}…"),
+                    update::Status::UpToDate => "Up to date".to_string(),
+                    update::Status::Failed(_) => "Couldn't check".to_string(),
+                    _ => "Check for updates".to_string(),
+                };
+                let r = row_button(ui, p, &format!("ⓘ  Nation {ver}"), &right);
+                let r = match &status {
+                    update::Status::Failed(e) => r.on_hover_text(format!("Update check failed: {e}\nClick to try again.")),
+                    _ => r.on_hover_text("Click to check for updates"),
+                };
+                if r.clicked() && !matches!(status, update::Status::Checking | update::Status::Downloading { .. }) {
+                    self.updater.check_now(ui.ctx());
+                }
+            }
+        }
+    }
+
+    pub(super) fn install_update(&mut self) {
+        self.save_now();
+        if self.updater.install() {
+            self.ctx.send_viewport_cmd(ViewportCommand::Close);
+        } else {
+            self.toast("Couldn't start the installer");
+        }
     }
 
     // ---- top bar -------------------------------------------------------------------------------
@@ -504,6 +557,14 @@ impl App {
                     }
                     let status = if self.dirty.is_some() { "Saving…" } else { "" };
                     ui.label(RichText::new(status).size(12.0).color(p.faint));
+                    if self.ws.settings.noside {
+                        if let update::Status::Ready { version, .. } = self.updater.status() {
+                            let b = egui::Button::new(RichText::new(format!("⬆ Update to {version}")).color(Color32::WHITE).size(13.0)).fill(p.accent);
+                            if ui.add(b).on_hover_text("Saves your work, installs the update and reopens Nation").clicked() {
+                                self.install_update();
+                            }
+                        }
+                    }
                 });
             });
         });

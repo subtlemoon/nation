@@ -1,10 +1,34 @@
 [package]
 name = "nation"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
+description = "A lightweight, local-first, Notion-style notes app"
+repository = "https://github.com/subtlemoon/nation"
+
+# Installer settings for `cargo packager` (https://github.com/crabnebula-dev/cargo-packager).
+# Produces a per-user NSIS installer like Tauri apps use: installs to %LOCALAPPDATA%/Nation without
+# admin rights, adds a Start menu shortcut and an "Apps & features" entry with an uninstaller.
+[package.metadata.packager]
+product-name = "Nation"
+identifier = "com.subtlemoon.nation"
+publisher = "subtlemoon"
+description = "A lightweight, local-first, Notion-style notes app"
+homepage = "https://github.com/subtlemoon/nation"
+category = "Productivity"
+icons = ["icons/32x32.png", "icons/128x128.png", "icons/icon.png", "icons/icon.ico"]
+before-packaging-command = "cargo build --release"
+out-dir = "target/packages"
+formats = ["nsis"]
+binaries = [{ path = "nation", main = true }]
+
+[package.metadata.packager.nsis]
+installer-mode = "currentUser"
+template = "installer/installer.nsi"
+installer-icon = "icons/icon.ico"
+compression = "lzma"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
 
 [features]
 default = ["gl"]
@@ -25,3 +49,7 @@ egui = { version = "0.37.0", default-features = false, features = ["monochrome_e
 memmap2 = "0.9.12"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.11.3"
+
+[build-dependencies]
+winresource = "0.1.34"

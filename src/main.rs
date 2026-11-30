@@ -1,126 +1,103 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::{fs, path::PathBuf};
+mod app;
+mod model;
 
-use tao::{
-    dpi::LogicalSize,
-    event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder},
-    window::WindowBuilder,
-};
-use wry::{WebContext, WebViewBuilder};
+use eframe::egui;
+use std::sync::Arc;
 
-const HTML: &str = include_str!("../ui/index.html");
-
-enum UserEvent {
-    Title(String),
-    Quit,
+/// Memory-map a system font. The pages are file-backed and shared with other apps, and Windows
+/// only loads the parts that are actually used, so even the 12 MB emoji font costs very little RAM.
+fn map_font(path: &std::path::Path) -> Option<&'static [u8]> {
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: system font files aren't modified while in use; the map lives for the whole run.
+    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    let map: &'static memmap2::Mmap = Box::leak(Box::new(map));
+    Some(&map[..])
 }
 
-/// Where page data lives: %APPDATA%\nation (Windows) or ~/.local/share/nation elsewhere.
-fn data_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("XDG_DATA_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("nation")
+/// Use the system fonts (Segoe UI, Consolas, Segoe UI Emoji/Symbol on Windows) and fall back to
+/// egui's small bundled fonts on other systems.
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let dir = std::env::var_os("WINDIR")
+        .map(|w| std::path::PathBuf::from(w).join("Fonts"))
+        .unwrap_or_default();
+    let mut load = |name: &str, file: &str, scale: f32| -> Option<String> {
+        let bytes = map_font(&dir.join(file))?;
+        let data = egui::FontData::from_static(bytes).tweak(egui::FontTweak { scale, ..Default::default() });
+        fonts.font_data.insert(name.into(), Arc::new(data));
+        Some(name.to_string())
+    };
+    let ui = load("ui", "segoeui.ttf", 1.0);
+    let bold = load("ui-bold", "segoeuib.ttf", 1.0);
+    let mono = load("mono", "consola.ttf", 1.0);
+    let symbols: Vec<String> = [load("emoji", "seguiemj.ttf", 0.92), load("symbols", "seguisym.ttf", 1.0)].into_iter().flatten().collect();
+
+    let builtin = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+    // Order: the system UI font, then system emoji/symbols, then egui's small bundled fonts as a
+    // last resort (they also cover emoji on systems without Segoe UI Emoji).
+    let family = |primary: Option<String>| -> Vec<String> {
+        primary.into_iter().chain(symbols.iter().cloned()).chain(builtin.iter().cloned()).collect()
+    };
+    let mono_builtin = fonts.families.get(&egui::FontFamily::Monospace).cloned().unwrap_or_default();
+    let mono_fam: Vec<String> = mono.into_iter().chain(symbols.iter().cloned()).chain(mono_builtin).collect();
+    fonts.families.insert(egui::FontFamily::Proportional, family(ui));
+    fonts.families.insert(egui::FontFamily::Name("bold".into()), family(bold));
+    fonts.families.insert(egui::FontFamily::Monospace, mono_fam);
+    ctx.set_fonts(fonts);
 }
 
-/// Write atomically so a crash mid-save never corrupts the workspace.
-fn save(path: &PathBuf, data: &str) {
-    let tmp = path.with_extension("json.tmp");
-    if fs::write(&tmp, data).is_ok() {
-        let _ = fs::rename(&tmp, path);
-    }
+/// Only one copy of Nation may run at a time; two copies would overwrite each other's saves.
+/// The lock is an open file that Windows won't let a second process open; it's released on exit.
+#[cfg(windows)]
+fn single_instance(dir: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(dir.join("nation.lock")).ok()
 }
 
-fn open_external(url: &str) {
-    #[cfg(windows)]
-    let _ = std::process::Command::new("explorer").arg(url).spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+#[cfg(not(windows))]
+fn single_instance(dir: &std::path::Path) -> Option<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("nation.lock")).ok()
 }
 
-fn main() {
-    let dir = data_dir();
-    let _ = fs::create_dir_all(&dir);
-    let db = dir.join("workspace.json");
+fn main() -> eframe::Result {
+    let dir = model::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let Some(_lock) = single_instance(&dir) else {
+        already_running();
+        return Ok(());
+    };
+    let path = dir.join("workspace.json");
+    let ws = model::Workspace::load(&path);
 
-    let initial = fs::read_to_string(&db).unwrap_or_else(|_| "null".into());
-    // JSON is valid JS, so it can be injected directly as a literal.
-    let init_script = format!("window.__NATION_DATA__ = {initial};");
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Nation")
+            .with_inner_size([1200.0, 800.0])
+            .with_min_inner_size([480.0, 360.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Nation",
+        options,
+        Box::new(move |cc| {
+            setup_fonts(&cc.egui_ctx);
+            app::style(&cc.egui_ctx);
+            Ok(Box::new(app::App::new(cc.egui_ctx.clone(), ws, path)))
+        }),
+    )
+}
 
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    let proxy = event_loop.create_proxy();
+#[cfg(windows)]
+fn already_running() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (text, title) = (wide("Nation is already open."), wide("Nation"));
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION) };
+}
 
-    let window = WindowBuilder::new()
-        .with_title("Nation")
-        .with_inner_size(LogicalSize::new(1200.0, 800.0))
-        .with_min_inner_size(LogicalSize::new(480.0, 360.0))
-        .build(&event_loop)
-        .expect("failed to create window");
-
-    let mut ctx = WebContext::new(Some(dir.join("webview")));
-    let save_path = db.clone();
-
-    let webview = WebViewBuilder::new_with_web_context(&mut ctx)
-        .with_initialization_script(init_script)
-        .with_html(HTML)
-        .with_devtools(cfg!(debug_assertions))
-        .with_navigation_handler(|url| {
-            // Keep the app on its own page; send real links to the browser.
-            if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
-                open_external(&url);
-                return false;
-            }
-            true
-        })
-        .with_new_window_req_handler(|url, _| {
-            open_external(&url);
-            wry::NewWindowResponse::Deny
-        })
-        .with_ipc_handler(move |req| {
-            let body = req.body();
-            if let Some(data) = body.strip_prefix("save:") {
-                save(&save_path, data);
-            } else if let Some(t) = body.strip_prefix("title:") {
-                let _ = proxy.send_event(UserEvent::Title(t.to_string()));
-            } else if let Some(url) = body.strip_prefix("open:") {
-                if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
-                    open_external(url);
-                }
-            } else if body == "quit" {
-                let _ = proxy.send_event(UserEvent::Quit);
-            }
-        })
-        .build(&window)
-        .expect("failed to create webview");
-
-    let mut closing = false;
-    event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
-        match event {
-            Event::UserEvent(UserEvent::Title(t)) => window.set_title(&t),
-            Event::UserEvent(UserEvent::Quit) => *control_flow = ControlFlow::Exit,
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                // Ask the page to flush any pending save, then quit when it replies.
-                // A second close request (e.g. the page is stuck) exits immediately.
-                if closing {
-                    *control_flow = ControlFlow::Exit;
-                } else {
-                    closing = true;
-                    let ok = webview
-                        .evaluate_script("try{window.__nationFlush&&window.__nationFlush()}finally{window.ipc.postMessage('quit')}")
-                        .is_ok();
-                    if !ok {
-                        *control_flow = ControlFlow::Exit;
-                    }
-                }
-            }
-            _ => {}
-        }
-    });
+#[cfg(not(windows))]
+fn already_running() {
+    eprintln!("Nation is already open.");
 }

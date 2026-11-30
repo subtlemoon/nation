@@ -1,0 +1,45 @@
+name: Release
+
+# Push a tag like v0.2.0 to build nation.exe and publish it as a GitHub release.
+# Run it manually from the Actions tab to just get the .exe as a build artifact.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nation-windows-x64
+          path: target/release/nation.exe
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp target/release/nation.exe nation-windows-x64.exe
+          gh release create "$GITHUB_REF_NAME" nation-windows-x64.exe \
+            --title "Nation $GITHUB_REF_NAME" --generate-notes

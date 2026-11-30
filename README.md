@@ -8,6 +8,11 @@ with the WebView already built into the operating system (WebView2 on Windows, W
 | Download / install size | **~0.6 MB** (single `.exe`) | 150–300 MB |
 | Memory at idle | ~25 MB (plus shared WebView2) | 200 MB+ |
 
+## Download
+
+Grab `nation-windows-x64.exe` from the [latest release](https://github.com/subtlemoon/nation/releases/latest) and run it.
+No installer needed (Windows 10/11; WebView2 is built in).
+
 ## Features
 
 - Nested pages in a sidebar tree, with icons, breadcrumbs, duplicate, move, and a Trash with restore
@@ -49,6 +54,13 @@ cargo build --release
 ```
 
 The release profile is tuned for size (`opt-level = "z"`, LTO, `panic = "abort"`, stripped symbols).
+
+To publish a new version, bump `version` in `Cargo.toml`, then push a tag — GitHub Actions builds the `.exe`
+and attaches it to a release:
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0
+```
 
 ## How it's made
 

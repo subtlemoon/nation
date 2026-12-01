@@ -55,7 +55,8 @@ impl App {
         let Some(src) = b.src.clone() else {
             let (r, resp) = ui.allocate_exact_size(vec2(w, 44.0), Sense::click());
             ui.painter().rect_filled(r, 6.0, if resp.hovered() { p.active } else { p.callout });
-            ui.painter().text(pos2(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, "🖼  Click to add an image", FontId::proportional(14.0), p.muted);
+            super::icons::paint(ui.painter(), pos2(r.left() + 20.0, r.center().y), super::icons::Icon::Image, p.muted);
+            ui.painter().text(pos2(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, "Add an image", FontId::proportional(14.0), p.muted);
             if resp.clicked() {
                 if let Some(name) = self.pick_image() {
                     b.src = Some(name);
@@ -190,8 +191,12 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             for b in buttons {
-                let label = format!("{}  {}", if b.new_row { "⊕" } else { "↗" }, b.text);
-                let resp = ui.add(egui::Button::new(RichText::new(label).size(13.5).color(p.text)).fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(6.0));
+                // A quiet 28px button: icon, then the label.
+                let g = ui.painter().layout_no_wrap(b.text.clone(), FontId::proportional(14.0), p.text);
+                let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 40.0, 28.0), Sense::click());
+                ui.painter().rect(r, 6.0, if resp.hovered() { p.hover } else { p.bg }, Stroke::new(1.0, p.border), StrokeKind::Inside);
+                super::icons::paint(ui.painter(), pos2(r.left() + 16.0, r.center().y), if b.new_row { super::icons::Icon::Plus } else { super::icons::Icon::ArrowUpRight }, p.muted);
+                ui.painter().galley(pos2(r.left() + 30.0, r.center().y - g.size().y / 2.0), g, p.text);
                 let target = b.page.clone().unwrap_or_default();
                 if resp.clicked() && self.ws.pages.contains_key(&target) {
                     if b.new_row && self.ws.is_db(&target) {

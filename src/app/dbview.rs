@@ -1,7 +1,8 @@
 //! Database UI: table / board / list / calendar views, cell editors, and the property, view and
 //! cell popups.
 
-use super::view::{menu_row, popup_area};
+use super::icons::{self, Icon};
+use super::view::{icon_button, menu_row, popup_area};
 use super::*;
 use crate::db::{self, Database, Filter, FilterOp, Prop, PropKind, Value, View, ViewKind};
 use chrono::Datelike;
@@ -24,7 +25,26 @@ pub(super) enum DbPop {
     View { db: String, pos: Pos2, section: Option<String> },
 }
 
-const ROW_H: f32 = 34.0;
+const ROW_H: f32 = 32.0;
+
+fn view_icon(k: ViewKind) -> Icon {
+    match k {
+        ViewKind::Table => Icon::Table,
+        ViewKind::Board => Icon::Board,
+        ViewKind::List => Icon::List,
+        ViewKind::Calendar => Icon::Calendar,
+        ViewKind::Gallery => Icon::Gallery,
+    }
+}
+
+fn prop_icon(k: PropKind) -> Icon {
+    icons::from_glyph(k.glyph()).unwrap_or(Icon::Text)
+}
+
+/// An emoji icon followed by a space, or nothing when the page has none.
+fn emoji_prefix(icon: &str) -> String {
+    if icon.is_empty() { String::new() } else { format!("{icon} ") }
+}
 
 fn col_width(k: PropKind) -> f32 {
     match k {
@@ -247,22 +267,60 @@ impl App {
 
         if inline {
             let title = self.ws.title_of(dbid);
-            let r = ui.add(egui::Label::new(RichText::new(format!("{} {}", self.ws.icon_of(dbid), title)).font(bold(18.0)).color(p.text)).sense(Sense::click()));
-            if r.on_hover_text("Open as full page").clicked() {
+            let g = ui.painter().layout_no_wrap(title.clone(), bold(16.0), p.text);
+            let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 32.0, 32.0), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(r, 6.0, p.hover);
+            }
+            let (pi, _) = self.ws.pages.get(dbid).map(|x| (x.icon.clone(), true)).unwrap_or_default();
+            icons::page_icon(ui.painter(), pos2(r.left() + 10.0, r.center().y), &pi, true, 16.0, p.muted);
+            ui.painter().galley(pos2(r.left() + 28.0, r.center().y - g.size().y / 2.0), g, p.text);
+            if resp.on_hover_text("Open as full page").clicked() {
                 self.open_page(dbid);
                 return;
             }
         }
 
-        // View tabs and toolbar.
+        // View tabs and toolbar. A view with a blank name shows only its icon, like Notion.
+        let mut label = String::from("View");
+        if !v.filters.is_empty() {
+            label = format!("View · {} filter{}", v.filters.len(), if v.filters.len() == 1 { "" } else { "s" });
+        }
+        if let Some((s, desc)) = &v.sort {
+            label.push_str(&format!(" · {} {}", Self::prop_name(&sdb, s), if *desc { "↓" } else { "↑" }));
+        }
+        let tab_w = |ui: &Ui, i: usize, view: &View| -> f32 {
+            if view.name.trim().is_empty() {
+                return 32.0;
+            }
+            let font = if i == vi { bold(14.0) } else { FontId::proportional(14.0) };
+            ui.fonts_mut(|f| f.layout_no_wrap(view.name.clone(), font, p.text)).size().x + 32.0
+        };
+        let tabs_w: f32 = views.iter().enumerate().map(|(i, x)| tab_w(ui, i, x) + 4.0).sum::<f32>() + 28.0;
+        let label_w = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), FontId::proportional(14.0), p.muted)).size().x + 36.0;
+        // Narrow columns drop the toolbar label, then the New button, so nothing overlaps.
+        let room = ui.available_width() - tabs_w;
+        let compact = room < label_w + 56.0 + 12.0;
+        let show_new = room >= 28.0 + 56.0 + 12.0;
         ui.horizontal(|ui| {
             for (i, view) in views.iter().enumerate() {
                 let on = i == vi;
-                let text = RichText::new(format!("{} {}", view.kind.glyph(), view.name)).size(13.5).color(if on { p.text } else { p.muted });
-                let r = ui.add(egui::Label::new(if on { text.strong() } else { text }).sense(Sense::click()));
-                if on {
-                    ui.painter().hline(r.rect.x_range(), r.rect.bottom() + 3.0, Stroke::new(2.0, p.text));
+                let blank = view.name.trim().is_empty();
+                let font = if on { bold(14.0) } else { FontId::proportional(14.0) };
+                let g = ui.painter().layout_no_wrap(view.name.clone(), font, if on { p.text } else { p.muted });
+                let (tr, resp) = ui.allocate_exact_size(vec2(tab_w(ui, i, view), 32.0), Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_filled(tr.shrink2(vec2(0.0, 2.0)), 6.0, p.hover);
                 }
+                let ix = if blank { tr.center().x } else { tr.left() + 14.0 };
+                icons::paint(ui.painter(), pos2(ix, tr.center().y), view_icon(view.kind), if on { p.text } else { p.muted });
+                if !blank {
+                    ui.painter().galley(pos2(tr.left() + 26.0, tr.center().y - g.size().y / 2.0), g, if on { p.text } else { p.muted });
+                }
+                if on {
+                    ui.painter().hline(tr.x_range(), tr.bottom(), Stroke::new(2.0, p.text));
+                }
+                let r = resp;
                 if r.clicked() {
                     if on {
                         self.open_db_pop(DbPop::View { db: dbid.into(), pos: r.rect.left_bottom() + vec2(0.0, 6.0), section: None });
@@ -271,9 +329,9 @@ impl App {
                         self.mark();
                     }
                 }
-                ui.add_space(8.0);
+                ui.add_space(4.0);
             }
-            let add = ui.add(egui::Label::new(RichText::new("+").size(16.0).color(p.faint)).sense(Sense::click())).on_hover_text("Add a view");
+            let add = icon_button(ui, p, Icon::Plus, "Add a view");
             if add.clicked() {
                 if let Some((vs, cur)) = self.views_mut(dbid) {
                     let kind = ViewKind::ALL.iter().copied().find(|k| !vs.iter().any(|x| x.kind == *k)).unwrap_or(ViewKind::Table);
@@ -284,18 +342,24 @@ impl App {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let new = egui::Button::new(RichText::new("New").color(Color32::WHITE).size(13.0)).fill(p.accent);
-                if ui.add(new).clicked() {
-                    self.add_row(&src, vec![]);
+                if show_new {
+                    let new = egui::Button::new(RichText::new("New").color(p.text).size(14.0)).fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(6.0).min_size(vec2(56.0, 28.0));
+                    if ui.add(new).clicked() {
+                        self.add_row(&src, vec![]);
+                    }
                 }
-                let mut label = String::from("⚙ View");
-                if !v.filters.is_empty() {
-                    label = format!("⚙ View · {} filter{}", v.filters.len(), if v.filters.len() == 1 { "" } else { "s" });
-                }
-                if let Some((s, desc)) = &v.sort {
-                    label.push_str(&format!(" · {} {}", Self::prop_name(&sdb, s), if *desc { "↓" } else { "↑" }));
-                }
-                let r = ui.add(egui::Label::new(RichText::new(label).size(13.0).color(p.muted)).sense(Sense::click()));
+                let r = if compact {
+                    icon_button(ui, p, Icon::Sliders, &label)
+                } else {
+                    let g = ui.painter().layout_no_wrap(label.clone(), FontId::proportional(14.0), p.muted);
+                    let (vr, vresp) = ui.allocate_exact_size(vec2(label_w, 28.0), Sense::click());
+                    if vresp.hovered() {
+                        ui.painter().rect_filled(vr, 6.0, p.hover);
+                    }
+                    icons::paint(ui.painter(), pos2(vr.left() + 16.0, vr.center().y), Icon::Sliders, p.muted);
+                    ui.painter().galley(pos2(vr.left() + 28.0, vr.center().y - g.size().y / 2.0), g, p.muted);
+                    vresp
+                };
                 if r.clicked() {
                     self.open_db_pop(DbPop::View { db: dbid.into(), pos: pos2(r.rect.left(), r.rect.bottom() + 6.0), section: None });
                 }
@@ -352,8 +416,9 @@ impl App {
                 if resp.hovered() {
                     painter.rect_filled(r, 0.0, p.hover);
                 }
-                let (g, name) = match pr { Some(pr) => (pr.kind.glyph(), pr.name.clone()), None => ("Aa", "Name".to_string()) };
-                ui.painter_at(r.shrink(2.0)).text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, format!("{g}  {name}"), FontId::proportional(13.0), p.muted);
+                let (ic, name) = match pr { Some(pr) => (prop_icon(pr.kind), pr.name.clone()), None => (Icon::Text, "Name".to_string()) };
+                icons::paint(ui.painter(), pos2(r.left() + 16.0, r.center().y), ic, p.faint);
+                ui.painter_at(r.shrink(2.0)).text(pos2(r.left() + 28.0, r.center().y), Align2::LEFT_CENTER, name, FontId::proportional(14.0), p.muted);
                 painter.vline(r.right(), r.y_range(), Stroke::new(1.0, p.border));
                 if resp.clicked() {
                     if let Some(pr) = pr {
@@ -444,7 +509,7 @@ impl App {
         let te = TextEdit::singleline(&mut title)
             .id(id)
             .frame(Frame::NONE)
-            .font(bold(14.0))
+            .font(FontId::proportional(14.0))
             .text_color(p.text)
             .hint_text(RichText::new("Untitled").color(p.faint))
             .margin(Margin::symmetric(4, 8));
@@ -460,7 +525,8 @@ impl App {
             let b = Rect::from_min_size(pos2(r.right() - open_w, r.top() + 6.0), vec2(52.0, ROW_H - 12.0));
             let resp = ui.interact(b, Id::unique(("open-row", row)), Sense::click());
             ui.painter().rect(b, 4.0, if resp.hovered() { p.active } else { p.bg }, Stroke::new(1.0, p.border), StrokeKind::Inside);
-            ui.painter().text(b.center(), Align2::CENTER_CENTER, "↗ Open", FontId::proportional(12.0), p.muted);
+            icons::paint(ui.painter(), pos2(b.left() + 12.0, b.center().y), Icon::ArrowUpRight, p.muted);
+            ui.painter().text(pos2(b.left() + 22.0, b.center().y), Align2::LEFT_CENTER, "Open", FontId::proportional(12.0), p.muted);
             if resp.clicked() {
                 self.open_page(row);
             }
@@ -531,7 +597,7 @@ impl App {
                 let b = Rect::from_center_size(pos2(r.left() + 18.0, r.center().y), vec2(16.0, 16.0));
                 if on {
                     painter.rect_filled(b, 3.0, p.accent);
-                    painter.text(b.center(), Align2::CENTER_CENTER, "✔", FontId::proportional(12.0), Color32::WHITE);
+                    icons::paint(&painter, b.center(), Icon::Check, Color32::WHITE);
                 } else {
                     painter.rect_stroke(b, 3.0, Stroke::new(1.5, p.muted), StrokeKind::Inside);
                 }
@@ -572,7 +638,7 @@ impl App {
                 let mut x = left.x;
                 if let Some(Value::Pages(ids)) = &val {
                     for pid in ids {
-                        let t = format!("↗ {}", self.ws.title_of(pid));
+                        let t = self.ws.title_of(pid);
                         let g = painter.text(pos2(x, left.y), Align2::LEFT_CENTER, t, FontId::proportional(13.5), p.text);
                         painter.hline(g.x_range(), g.bottom(), Stroke::new(1.0, p.border));
                         x = g.right() + 10.0;
@@ -699,7 +765,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(238.0);
                 let title = if page.title.trim().is_empty() { "Untitled".to_string() } else { page.title.clone() };
-                let t = if page.icon.is_empty() { title } else { format!("{} {title}", page.icon) };
+                let t = format!("{}{title}", emoji_prefix(&page.icon));
                 ui.add(egui::Label::new(RichText::new(t).font(bold(14.0)).color(p.text)).wrap());
                 for pr in shown {
                     let Some(v) = page.props.get(&pr.id) else { continue };
@@ -747,7 +813,7 @@ impl App {
                 ui.painter().rect_filled(r, 4.0, p.hover);
             }
             let title = if page.title.trim().is_empty() { "Untitled".to_string() } else { page.title.clone() };
-            ui.painter().text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, format!("{} {title}", self.ws.icon_of(row)), FontId::proportional(14.5), p.text);
+            ui.painter().text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, format!("{}{title}", emoji_prefix(&page.icon)), FontId::proportional(14.0), p.text);
             let mut x = r.right() - 8.0;
             for pr in shown.iter().rev().take(4) {
                 let Some(v) = page.props.get(&pr.id) else { continue };
@@ -802,13 +868,13 @@ impl App {
             let label = chrono::NaiveDate::from_ymd_opt(y, m, 1).map(|d| d.format("%B %Y").to_string()).unwrap_or_default();
             ui.label(RichText::new(label).font(bold(16.0)).color(p.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("›").clicked() {
+                if icon_button(ui, p, Icon::ChevronRight, "Next month").clicked() {
                     set_month = Some(if m == 12 { (y + 1, 1) } else { (y, m + 1) });
                 }
                 if ui.button("Today").clicked() {
                     set_month = Some((today.year(), today.month()));
                 }
-                if ui.button("‹").clicked() {
+                if icon_button(ui, p, Icon::ChevronLeft, "Previous month").clicked() {
                     set_month = Some(if m == 1 { (y - 1, 12) } else { (y, m - 1) });
                 }
             });
@@ -959,7 +1025,7 @@ impl App {
                         Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
                             ui.set_width(card_w - 20.0);
                             let title = if page.title.trim().is_empty() { "Untitled".to_string() } else { page.title.clone() };
-                            let t = format!("{} {title}", self.ws.icon_of(row));
+                            let t = format!("{}{title}", emoji_prefix(&page.icon));
                             ui.add(egui::Label::new(RichText::new(t).font(bold(14.5)).color(p.text)).truncate());
                             for pr in &shown {
                                 let Some(val) = page.props.get(&pr.id) else { continue };
@@ -1007,7 +1073,8 @@ impl App {
             if resp.hovered() {
                 ui.painter().rect_filled(name_r, 4.0, p.hover);
             }
-            ui.painter_at(name_r).text(pos2(name_r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, format!("{}  {}", pr.kind.glyph(), pr.name), FontId::proportional(14.0), p.muted);
+            icons::paint(ui.painter(), pos2(name_r.left() + 12.0, r.center().y), prop_icon(pr.kind), p.faint);
+            ui.painter_at(name_r).text(pos2(name_r.left() + 28.0, r.center().y), Align2::LEFT_CENTER, &pr.name, FontId::proportional(14.0), p.muted);
             if resp.clicked() {
                 self.open_db_pop(DbPop::Prop { db: dbid.into(), prop: pr.id.clone(), pos: name_r.left_bottom(), section: None });
             }
@@ -1211,7 +1278,7 @@ impl App {
                         }
                         pill(ui.painter(), pos2(r.left() + 6.0, r.center().y), &o.name, &o.color, dark);
                         if chosen.contains(&o.name) {
-                            ui.painter().text(pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, "✔", FontId::proportional(13.0), p.muted);
+                            icons::paint(ui.painter(), pos2(r.right() - 16.0, r.center().y), Icon::Check, p.muted);
                         }
                         if resp.clicked() {
                             pick = Some(o.name.clone());
@@ -1453,7 +1520,7 @@ impl App {
             ui.label(RichText::new("  Layout").size(12.0).color(p.faint));
             ui.horizontal(|ui| {
                 for k in ViewKind::ALL {
-                    if ui.add(egui::Button::selectable(v.kind == k, format!("{} {}", k.glyph(), k.name()))).clicked() {
+                    if ui.add(egui::Button::selectable(v.kind == k, k.name())).clicked() {
                         if v.name == v.kind.name() {
                             v.name = k.name().into();
                         }
@@ -1578,7 +1645,7 @@ impl App {
             ui.label(RichText::new("  Properties shown").size(12.0).color(p.faint));
             for pr in &db.props {
                 let mut shown = !v.hidden.contains(&pr.id);
-                if ui.checkbox(&mut shown, format!("{} {}", pr.kind.glyph(), pr.name)).changed() {
+                if ui.checkbox(&mut shown, pr.name.clone()).changed() {
                     if shown { v.hidden.retain(|x| *x != pr.id) } else { v.hidden.push(pr.id.clone()) }
                 }
             }

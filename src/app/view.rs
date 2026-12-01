@@ -35,12 +35,12 @@ struct Base {
 
 fn base_for(kind: Kind, checked: bool, p: &Pal) -> Base {
     let (size, line, bold) = match kind {
-        Kind::H1 => (30.0, 40.0, true),
+        Kind::H1 => (32.0, 40.0, true),
         Kind::H2 => (24.0, 32.0, true),
-        Kind::H3 => (19.5, 27.0, true),
-        Kind::Quote => (17.0, 26.0, false),
-        Kind::Code => (14.0, 22.0, false),
-        _ => (16.0, 25.0, false),
+        Kind::H3 => (20.0, 28.0, true),
+        Kind::Quote => (16.0, 24.0, false),
+        Kind::Code => (14.0, 20.0, false),
+        _ => (16.0, 24.0, false),
     };
     let done = kind == Kind::Todo && checked;
     Base {
@@ -80,9 +80,6 @@ fn fmt(b: &Base, st: &model::Style) -> TextFormat {
         f.strikethrough = Stroke::new(1.0, f.color);
     }
     if st.link {
-        if !b.mono && !st.code {
-            f.font_id = FontId::new(size, FontFamily::Name("bold".into()));
-        }
         f.underline = Stroke::new(1.0, b.faint);
     }
     f
@@ -198,45 +195,103 @@ fn typed_slash(before: &str, text: &str) -> Option<usize> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Small drawing helpers
+// Small drawing helpers. Rows, icons and controls sit on a 4px grid: rows are 32 tall, icons are
+// 16px in a 20px box, labels start 28px after the icon box.
 
-fn row_button(ui: &mut Ui, p: &Pal, left: &str, right: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+use super::icons::{self, Icon};
+
+/// A small key label, like a keycap: "Ctrl K".
+pub(super) fn keycap(ui: &Ui, p: &Pal, right_center: Pos2, text: &str) {
+    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::monospace(11.0), p.faint);
+    let r = Rect::from_min_size(pos2(right_center.x - g.size().x - 8.0, right_center.y - 10.0), vec2(g.size().x + 8.0, 20.0));
+    ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, p.border), StrokeKind::Inside);
+    ui.painter().galley(pos2(r.left() + 4.0, r.center().y - g.size().y / 2.0), g, p.faint);
+}
+
+/// A navigation row: icon, label, and a keycap or quiet text on the right.
+fn row_button(ui: &mut Ui, p: &Pal, icon: Icon, label: &str, right: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(rect, 5.0, p.hover);
+        ui.painter().rect_filled(rect, 6.0, p.hover);
     }
-    ui.painter().text(pos2(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, left, FontId::proportional(14.0), p.muted);
-    if !right.is_empty() {
-        ui.painter().text(pos2(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, right, FontId::monospace(11.0), p.faint);
+    icons::paint(ui.painter(), pos2(rect.left() + 18.0, rect.center().y), icon, p.muted);
+    ui.painter().text(pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(14.0), p.muted);
+    if right.starts_with("Ctrl") {
+        keycap(ui, p, pos2(rect.right() - 8.0, rect.center().y), right);
+    } else if !right.is_empty() {
+        ui.painter().text(pos2(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, right, FontId::proportional(12.0), p.faint);
     }
     resp
 }
 
+/// A quiet text action with an icon (28 tall), like "Add icon" above a page title.
+fn quiet_action(ui: &mut Ui, p: &Pal, icon: Icon, label: &str) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(14.0), p.faint);
+    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 36.0, 28.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 6.0, p.hover);
+    }
+    icons::paint(ui.painter(), pos2(r.left() + 16.0, r.center().y), icon, p.faint);
+    ui.painter().galley(pos2(r.left() + 28.0, r.center().y - g.size().y / 2.0), g, p.faint);
+    resp
+}
+
+/// A square icon button (28×28) with a hover surface.
+pub(super) fn icon_button(ui: &mut Ui, p: &Pal, icon: Icon, tip: &str) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 6.0, p.hover);
+    }
+    icons::paint(ui.painter(), r.center(), icon, p.muted);
+    if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
+}
+
+/// A menu row. Rows with a description (the / menu) show their icon on a small tile; plain menu
+/// rows show the icon alone, in the same column as the labels of other rows.
 pub(super) fn menu_row(ui: &mut Ui, p: &Pal, glyph: &str, label: &str, sub: Option<&str>, sel: bool, danger: bool, check: bool) -> egui::Response {
-    let h = if sub.is_some() { 42.0 } else { 30.0 };
+    let h = if sub.is_some() { 44.0 } else { 32.0 };
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     let painter = ui.painter();
     if sel || resp.hovered() {
-        painter.rect_filled(rect, 5.0, p.hover);
+        painter.rect_filled(rect, 6.0, p.hover);
     }
-    let g = Rect::from_center_size(pos2(rect.left() + 21.0, rect.center().y), vec2(26.0, 26.0));
-    painter.rect_filled(g, 5.0, p.bg);
-    painter.rect_stroke(g, 5.0, Stroke::new(1.0, p.border), StrokeKind::Inside);
-    painter.text(g.center(), Align2::CENTER_CENTER, glyph, bold(12.0), p.muted);
     let col = if danger { p.danger } else { p.text };
-    let x = g.right() + 10.0;
+    let icon_col = if danger { p.danger } else { p.muted };
+    let x;
+    if sub.is_some() {
+        let g = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 14.0), vec2(28.0, 28.0));
+        painter.rect_filled(g, 6.0, p.bg);
+        painter.rect_stroke(g, 6.0, Stroke::new(1.0, p.border), StrokeKind::Inside);
+        match icons::from_glyph(glyph) {
+            Some(i) => icons::paint(painter, g.center(), i, icon_col),
+            None => {
+                painter.text(g.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(13.0), icon_col);
+            }
+        }
+        x = g.right() + 12.0;
+    } else {
+        let c = pos2(rect.left() + 18.0, rect.center().y);
+        match icons::from_glyph(glyph) {
+            Some(i) => icons::paint(painter, c, i, icon_col),
+            None if !glyph.is_empty() => {
+                painter.text(c, Align2::CENTER_CENTER, glyph, FontId::proportional(14.0), icon_col);
+            }
+            None => {}
+        }
+        x = rect.left() + 36.0;
+    }
+    let clip = Rect::from_min_max(pos2(x, rect.top()), pos2(rect.right() - if check { 28.0 } else { 8.0 }, rect.bottom()));
     match sub {
         Some(s) => {
-            painter.text(pos2(x, rect.center().y - 8.0), Align2::LEFT_CENTER, label, FontId::proportional(14.0), col);
-            let clip = Rect::from_min_max(pos2(x, rect.top()), pos2(rect.right() - 6.0, rect.bottom()));
-            ui.painter_at(clip).text(pos2(x, rect.center().y + 9.0), Align2::LEFT_CENTER, s, FontId::proportional(12.0), p.faint);
+            ui.painter_at(clip).text(pos2(x, rect.center().y - 8.0), Align2::LEFT_CENTER, label, FontId::proportional(14.0), col);
+            ui.painter_at(clip).text(pos2(x, rect.center().y + 8.0), Align2::LEFT_CENTER, s, FontId::proportional(12.0), p.faint);
         }
         None => {
-            painter.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(14.0), col);
+            ui.painter_at(clip).text(pos2(x, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(14.0), col);
         }
     }
     if check {
-        ui.painter().text(pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, "✔", FontId::proportional(13.0), p.muted);
+        icons::paint(ui.painter(), pos2(rect.right() - 16.0, rect.center().y), Icon::Check, p.muted);
     }
     resp
 }
@@ -247,7 +302,7 @@ pub(super) fn popup_area<R>(ctx: &egui::Context, id: &str, pos: Pos2, p: &Pal, w
             .fill(p.bg)
             .stroke(Stroke::new(1.0, p.border))
             .corner_radius(8.0)
-            .inner_margin(Margin::same(6))
+            .inner_margin(Margin::same(4))
             .show(ui, |ui| {
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -387,78 +442,86 @@ impl App {
     fn sidebar(&mut self, ui: &mut Ui, p: &Pal) {
         egui::Panel::left("side")
             .resizable(false)
-            .exact_size(250.0)
-            .frame(Frame::new().fill(p.side).inner_margin(Margin::symmetric(6, 8)).stroke(Stroke::new(1.0, p.border)))
+            .exact_size(248.0)
+            .frame(Frame::new().fill(p.side).inner_margin(Margin::symmetric(8, 8)).stroke(Stroke::new(1.0, p.border)))
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                // Workspace header
-                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
-                let logo = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 11.0), vec2(22.0, 22.0));
-                ui.painter().rect_filled(logo, 5.0, p.text);
-                ui.painter().text(logo.center(), Align2::CENTER_CENTER, "N", bold(13.0), p.side);
-                ui.painter().text(pos2(logo.right() + 10.0, rect.center().y), Align2::LEFT_CENTER, "Nation", bold(15.0), p.text);
-                let hide = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(26.0, 26.0));
-                let hr = ui.interact(hide, Id::unique("hide-side"), Sense::click()).on_hover_text("Close sidebar (Ctrl+\\)");
+                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                // Workspace: a flat mark and the name.
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+                let logo = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(20.0, 20.0));
+                ui.painter().rect_filled(logo, 4.0, p.text);
+                ui.painter().text(logo.center(), Align2::CENTER_CENTER, "N", bold(12.0), p.side);
+                ui.painter().text(pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, "Nation", bold(14.0), p.text);
+                let hide = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(28.0, 28.0));
+                let hr = ui.interact(hide, Id::unique("hide-side"), Sense::click()).on_hover_text("Close sidebar  Ctrl+\\");
                 if hr.hovered() {
-                    ui.painter().rect_filled(hide, 5.0, p.active);
+                    ui.painter().rect_filled(hide, 6.0, p.active);
                 }
-                ui.painter().text(hide.center(), Align2::CENTER_CENTER, "«", FontId::proportional(16.0), p.muted);
+                icons::paint(ui.painter(), hide.center(), Icon::ChevronsLeft, p.muted);
                 if hr.clicked() {
                     self.ws.settings.noside = true;
                     self.mark();
                 }
                 ui.add_space(4.0);
-                if row_button(ui, p, "🔍  Search", "Ctrl K").clicked() {
+                if row_button(ui, p, Icon::Search, "Search", "Ctrl K").clicked() {
                     self.toggle_search();
                 }
-                if row_button(ui, p, "➕  New page", "Ctrl N").clicked() {
+                if row_button(ui, p, Icon::Plus, "New page", "Ctrl N").clicked() {
                     self.new_page(None);
                 }
-                ui.add_space(12.0);
-                ui.label(RichText::new("   Pages").size(12.0).color(p.faint).strong());
-                ui.add_space(4.0);
+                ui.add_space(24.0);
+                let (lr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+                ui.painter().text(pos2(lr.left() + 8.0, lr.center().y), Align2::LEFT_CENTER, "Pages", FontId::proportional(12.0), p.faint);
+                ui.add_space(6.0);
 
-                let foot = 64.0;
+                let foot = 4.0 * 34.0 + 8.0;
                 let rows = self.tree_rows();
                 let mut act: Option<Act> = None;
                 ScrollArea::vertical().max_height((ui.available_height() - foot).max(40.0)).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
                     if rows.is_empty() {
-                        ui.label(RichText::new("     No pages yet").color(p.faint));
+                        ui.label(RichText::new("No pages yet").color(p.faint).size(14.0));
                     }
                     for (id, depth, kids) in &rows {
-                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
                         let on = self.ws.current.as_deref() == Some(id.as_str());
                         if on {
-                            ui.painter().rect_filled(rect, 5.0, p.active);
+                            ui.painter().rect_filled(rect, 6.0, p.active);
                         } else if resp.hovered() {
-                            ui.painter().rect_filled(rect, 5.0, p.hover);
+                            ui.painter().rect_filled(rect, 6.0, p.hover);
                         }
-                        let x0 = rect.left() + 4.0 + *depth as f32 * 14.0;
-                        let arrow = Rect::from_min_size(pos2(x0, rect.top() + 4.0), vec2(20.0, 20.0));
+                        // The icon sits in the same column as the icons above; on hover a page with
+                        // sub-pages shows its chevron there instead, like Notion.
+                        let x0 = rect.left() + 8.0 + *depth as f32 * 16.0;
+                        let ibox = Rect::from_min_size(pos2(x0, rect.center().y - 10.0), vec2(20.0, 20.0));
                         let open = self.ws.pages[id].open;
-                        let (glyph, gsize) = if *kids { (if open { "⏷" } else { "⏵" }, 11.0) } else { ("•", 12.0) };
-                        if *kids && resp.hovered() && arrow.contains(resp.hover_pos().unwrap_or_default()) {
-                            ui.painter().rect_filled(arrow, 4.0, p.active);
+                        let hover_box = resp.hovered() && ibox.contains(resp.hover_pos().unwrap_or_default());
+                        if *kids && resp.hovered() {
+                            if hover_box {
+                                ui.painter().rect_filled(ibox, 4.0, p.active);
+                            }
+                            icons::paint(ui.painter(), ibox.center(), if open { Icon::ChevronDown } else { Icon::ChevronRight }, p.muted);
+                        } else {
+                            let pg = &self.ws.pages[id];
+                            icons::page_icon(ui.painter(), ibox.center(), &pg.icon, pg.db.is_some(), 16.0, p.muted);
                         }
-                        ui.painter().text(arrow.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(gsize), p.faint);
-                        ui.painter().text(pos2(x0 + 32.0, rect.center().y), Align2::CENTER_CENTER, self.ws.icon_of(id), FontId::proportional(15.0), p.text);
-                        let acts_w = if resp.hovered() { 50.0 } else { 0.0 };
-                        let clip = Rect::from_min_max(pos2(x0 + 44.0, rect.top()), pos2(rect.right() - acts_w - 4.0, rect.bottom()));
+                        let acts_w = if resp.hovered() { 56.0 } else { 0.0 };
+                        let clip = Rect::from_min_max(pos2(x0 + 28.0, rect.top()), pos2(rect.right() - acts_w - 4.0, rect.bottom()));
                         let font = if on { bold(14.0) } else { FontId::proportional(14.0) };
                         ui.painter_at(clip).text(pos2(clip.left(), rect.center().y), Align2::LEFT_CENTER, self.ws.title_of(id), font, if on { p.text } else { p.muted });
-                        let plus = Rect::from_center_size(pos2(rect.right() - 14.0, rect.center().y), vec2(22.0, 22.0));
-                        let dots = Rect::from_center_size(pos2(rect.right() - 38.0, rect.center().y), vec2(22.0, 22.0));
+                        let plus = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(24.0, 24.0));
+                        let dots = Rect::from_center_size(pos2(rect.right() - 44.0, rect.center().y), vec2(24.0, 24.0));
                         if resp.hovered() {
-                            for (r, g) in [(plus, "+"), (dots, "⋯")] {
+                            for (r, ic) in [(plus, Icon::Plus), (dots, Icon::More)] {
                                 if r.contains(resp.hover_pos().unwrap_or_default()) {
                                     ui.painter().rect_filled(r, 4.0, p.active);
                                 }
-                                ui.painter().text(r.center(), Align2::CENTER_CENTER, g, FontId::proportional(15.0), p.muted);
+                                icons::paint(ui.painter(), r.center(), ic, p.muted);
                             }
                         }
                         if resp.clicked() {
                             let at = resp.interact_pointer_pos().unwrap_or_default();
-                            act = Some(if *kids && arrow.contains(at) {
+                            act = Some(if *kids && ibox.contains(at) {
                                 let pg = self.ws.pages.get_mut(id).unwrap();
                                 pg.open = !pg.open;
                                 self.mark();
@@ -480,10 +543,11 @@ impl App {
                     self.apply(a);
                 }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
                     self.update_row(ui, p);
                     let t = self.ws.settings.theme.clone().unwrap_or_else(|| "system".into());
-                    let label = format!("◐  Theme: {}{}", t[..1].to_uppercase(), &t[1..]);
-                    if row_button(ui, p, &label, "").clicked() {
+                    let label = format!("Theme: {}{}", t[..1].to_uppercase(), &t[1..]);
+                    if row_button(ui, p, Icon::Theme, &label, "").clicked() {
                         let next = match t.as_str() {
                             "system" => "light",
                             "light" => "dark",
@@ -492,10 +556,10 @@ impl App {
                         self.ws.settings.theme = Some(next.into());
                         self.mark();
                     }
-                    if row_button(ui, p, "⤓  Import from Notion…", "").on_hover_text("Choose the .zip from Notion's Export (Markdown & CSV)").clicked() {
+                    if row_button(ui, p, Icon::Import, "Import from Notion", "").on_hover_text("Choose the .zip from Notion's export (Markdown & CSV)").clicked() {
                         self.apply(Act::ImportNotion);
                     }
-                    if row_button(ui, p, "🗑  Trash", "").clicked() {
+                    if row_button(ui, p, Icon::Trash, "Trash", "").clicked() {
                         self.modal = Some(Modal::Trash { confirm: None });
                     }
                 });
@@ -509,30 +573,32 @@ impl App {
         let ver = update::current_version();
         match self.updater.status() {
             update::Status::Ready { version, .. } => {
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-                ui.painter().rect_filled(rect.shrink2(vec2(2.0, 2.0)), 6.0, if resp.hovered() { p.accent } else { p.accent.gamma_multiply(0.85) });
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, format!("⬆  Restart to update to {version}"), bold(13.0), Color32::WHITE);
+                // The one accent in the sidebar: an update that's ready to install.
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+                ui.painter().rect_filled(rect, 6.0, if resp.hovered() { p.accent } else { p.accent.gamma_multiply(0.9) });
+                icons::paint(ui.painter(), pos2(rect.left() + 18.0, rect.center().y), Icon::ArrowUp, Color32::WHITE);
+                ui.painter().text(pos2(rect.left() + 36.0, rect.center().y), Align2::LEFT_CENTER, format!("Restart to update to {version}"), FontId::proportional(14.0), Color32::WHITE);
                 if resp.on_hover_text("Saves your work, installs the update and reopens Nation").clicked() {
                     self.install_update();
                 }
             }
             update::Status::Available { version, page } => {
-                if row_button(ui, p, &format!("⬆  Nation {version} available"), "Download").clicked() {
+                if row_button(ui, p, Icon::ArrowUp, &format!("Nation {version} available"), "Download").clicked() {
                     super::view::open_url_pub(&page);
                 }
             }
             status => {
                 let right = match &status {
-                    update::Status::Checking => "Checking…".to_string(),
-                    update::Status::Downloading { version } => format!("Downloading {version}…"),
+                    update::Status::Checking => "Checking".to_string(),
+                    update::Status::Downloading { version } => format!("Downloading {version}"),
                     update::Status::UpToDate => "Up to date".to_string(),
                     update::Status::Failed(_) => "Couldn't check".to_string(),
-                    _ => "Check for updates".to_string(),
+                    _ => String::new(),
                 };
-                let r = row_button(ui, p, &format!("ⓘ  Nation {ver}"), &right);
+                let r = row_button(ui, p, Icon::Info, &format!("Nation {ver}"), &right);
                 let r = match &status {
-                    update::Status::Failed(e) => r.on_hover_text(format!("Update check failed: {e}\nClick to try again.")),
-                    _ => r.on_hover_text("Click to check for updates"),
+                    update::Status::Failed(e) => r.on_hover_text(format!("Update check failed: {e}\nClick to try again")),
+                    _ => r.on_hover_text("Check for updates"),
                 };
                 if r.clicked() && !matches!(status, update::Status::Checking | update::Status::Downloading { .. }) {
                     self.updater.check_now(ui.ctx());
@@ -555,26 +621,30 @@ impl App {
     fn topbar(&mut self, ui: &mut Ui, p: &Pal) {
         egui::Panel::top("top").exact_size(44.0).frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(12, 8))).show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if self.ws.settings.noside {
-                    if ui.add(egui::Label::new(RichText::new(" » ").size(16.0).color(p.muted)).sense(Sense::click())).on_hover_text("Open sidebar (Ctrl+\\)").clicked() {
-                        self.ws.settings.noside = false;
-                        self.mark();
-                    }
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if self.ws.settings.noside && icon_button(ui, p, Icon::ChevronRight, "Open sidebar  Ctrl+\\").clicked() {
+                    self.ws.settings.noside = false;
+                    self.mark();
                 }
                 let Some(cur) = self.cur() else { return };
                 let path = self.ws.path_of(&cur);
                 let mut open = None;
                 for (k, id) in path.iter().enumerate() {
                     if k > 0 {
-                        ui.label(RichText::new(" / ").color(p.faint));
+                        ui.label(RichText::new("/").size(14.0).color(p.faint));
                     }
-                    let text = format!("{} {}", self.ws.icon_of(id), self.ws.title_of(id));
-                    let r = ui.add(egui::Label::new(RichText::new(text).size(14.0).color(p.text)).sense(Sense::click()).truncate());
-                    if r.hovered() {
-                        ui.painter().rect_filled(r.rect.expand(3.0), 4.0, p.hover);
+                    // Breadcrumb: icon and title on one 28px surface.
+                    let title = self.ws.title_of(id);
+                    let g = ui.painter().layout_no_wrap(title.clone(), FontId::proportional(14.0), p.text);
+                    let w = (g.size().x + 36.0).min(240.0);
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(r, 6.0, p.hover);
                     }
-                    if r.clicked() {
+                    let pg = &self.ws.pages[id];
+                    icons::page_icon(ui.painter(), pos2(r.left() + 14.0, r.center().y), &pg.icon, pg.db.is_some(), 16.0, p.muted);
+                    ui.painter_at(r.shrink2(vec2(4.0, 0.0))).galley(pos2(r.left() + 28.0, r.center().y - g.size().y / 2.0), g, p.text);
+                    if resp.clicked() {
                         open = Some(id.clone());
                     }
                 }
@@ -582,7 +652,7 @@ impl App {
                     self.open_page(&id);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let r = ui.add(egui::Label::new(RichText::new(" ⋯ ").size(18.0).color(p.muted)).sense(Sense::click())).on_hover_text("Page options");
+                    let r = icon_button(ui, p, Icon::More, "Page options");
                     if r.clicked() {
                         let pg = &self.ws.pages[&cur];
                         let words: usize = pg.blocks.iter().map(|b| b.text.split_whitespace().count()).sum();
@@ -590,17 +660,21 @@ impl App {
                             MItem::new("M↓", "Copy as Markdown", Act::CopyMd),
                             MItem::new("↔", "Full width", Act::ToggleWide).on(pg.wide),
                             MItem::new("⧉", "Duplicate page", Act::DupPage(cur.clone())),
-                            MItem::new("→", "Move to…", Act::MovePick(cur.clone())),
+                            MItem::new("→", "Move to", Act::MovePick(cur.clone())),
                             MItem::new("🗑", "Move to Trash", Act::Trash(cur.clone())).danger(),
                         ];
                         items.push(MItem::header(&format!("{words} words")));
-                        self.open_menu(pos2(r.rect.right() - 240.0, r.rect.bottom() + 6.0), items);
+                        self.open_menu(pos2(r.rect.right() - 240.0, r.rect.bottom() + 4.0), items);
                     }
-                    let status = if self.dirty.is_some() { "Saving…" } else { "" };
-                    ui.label(RichText::new(status).size(12.0).color(p.faint));
+                    // Signature: a quiet dot while changes are being written to disk.
+                    let (dr, dresp) = ui.allocate_exact_size(vec2(16.0, 28.0), Sense::hover());
+                    if self.dirty.is_some() {
+                        ui.painter().circle_filled(dr.center(), 3.0, p.faint);
+                        dresp.on_hover_text("Saving to this computer");
+                    }
                     if self.ws.settings.noside {
                         if let update::Status::Ready { version, .. } = self.updater.status() {
-                            let b = egui::Button::new(RichText::new(format!("⬆ Update to {version}")).color(Color32::WHITE).size(13.0)).fill(p.accent);
+                            let b = egui::Button::new(RichText::new(format!("Update to {version}")).color(Color32::WHITE).size(13.0)).fill(p.accent).corner_radius(6.0);
                             if ui.add(b).on_hover_text("Saves your work, installs the update and reopens Nation").clicked() {
                                 self.install_update();
                             }
@@ -630,7 +704,10 @@ impl App {
                 ui.vertical(|ui| {
                     ui.set_width(col);
                     ui.add_space(if self.ws.pages[&cur].cover.is_some() { 12.0 } else { 40.0 });
-                    self.header(ui, p, &cur);
+                    ui.horizontal_top(|ui| {
+                        ui.add_space(24.0);
+                        ui.vertical(|ui| self.header(ui, p, &cur));
+                    });
                     ui.add_space(10.0);
                     if is_db {
                         self.db_view(ui, p, &cur, false, None);
@@ -664,13 +741,13 @@ impl App {
         let r = ui
             .horizontal(|ui| {
                 let r = if icon.is_empty() {
-                    ui.add(egui::Label::new(RichText::new("☺ Add icon").size(14.0).color(p.faint)).sense(Sense::click()))
+                    quiet_action(ui, p, Icon::Bulb, "Add icon")
                 } else {
                     ui.add(egui::Label::new(RichText::new(&icon).size(56.0)).sense(Sense::click())).on_hover_text("Change icon")
                 };
                 if !has_cover {
-                    ui.add_space(12.0);
-                    add_cover = ui.add(egui::Label::new(RichText::new("🖼 Add cover").size(14.0).color(p.faint)).sense(Sense::click())).clicked();
+                    ui.add_space(4.0);
+                    add_cover = quiet_action(ui, p, Icon::Image, "Add cover").clicked();
                 }
                 r
             })
@@ -689,11 +766,11 @@ impl App {
         self.apply_pending(ui.ctx(), TITLE, id, &title);
         let out = TextEdit::multiline(&mut title)
             .id(id)
-            .font(bold(38.0))
+            .font(bold(40.0))
             .text_color(p.text)
             .frame(Frame::NONE)
             .margin(Margin::symmetric(0, 4))
-            .hint_text(RichText::new("Untitled").font(bold(38.0)).color(p.faint))
+            .hint_text(RichText::new("Untitled").font(bold(40.0)).color(p.faint))
             .desired_width(f32::INFINITY)
             .desired_rows(1)
             .return_key(None)
@@ -862,9 +939,9 @@ impl App {
             return;
         }
         let gap = match b.kind {
-            Kind::H1 => 18.0,
+            Kind::H1 => 20.0,
             Kind::H2 => 12.0,
-            Kind::H3 => 6.0,
+            Kind::H3 => 8.0,
             Kind::Callout | Kind::Code => 4.0,
             _ => 0.0,
         };
@@ -876,14 +953,14 @@ impl App {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space(b.indent as f32 * 26.0);
             // Drag handle (click for the block menu).
-            let lh = base.line + 6.0 + if b.kind == Kind::Code { 14.0 } else { 0.0 };
+            let lh = base.line + 4.0 + if b.kind == Kind::Code { 12.0 } else { 0.0 };
             let (hr, hresp) = ui.allocate_exact_size(vec2(24.0, lh), Sense::click_and_drag());
             if hovered || hresp.hovered() {
                 let dot = Rect::from_center_size(pos2(hr.center().x, hr.top() + 3.0 + base.line / 2.0), vec2(20.0, 24.0));
                 if hresp.hovered() {
                     ui.painter().rect_filled(dot, 4.0, p.hover);
                 }
-                ui.painter().text(dot.center(), Align2::CENTER_CENTER, "⠿", FontId::proportional(16.0), p.faint);
+                icons::paint(ui.painter(), dot.center(), Icon::Grip, p.faint);
             }
             if hresp.drag_started() {
                 self.drag = Some((b.id.clone(), None));
@@ -911,15 +988,16 @@ impl App {
                 }
                 Kind::Page => {
                     let pid = b.page.clone().unwrap_or_default();
-                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
                     if resp.hovered() {
                         ui.painter().rect_filled(r, 4.0, p.hover);
                     }
                     let exists = self.ws.pages.contains_key(&pid);
                     let trashed = exists && self.ws.is_trashed(&pid);
-                    ui.painter().text(pos2(r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, self.ws.icon_of(&pid), FontId::proportional(16.0), p.text);
+                    let (pi, pdb) = self.ws.pages.get(&pid).map(|x| (x.icon.clone(), x.db.is_some())).unwrap_or_default();
+                    icons::page_icon(ui.painter(), pos2(r.left() + 10.0, r.center().y), &pi, pdb, 16.0, p.muted);
                     let label = if trashed { format!("{} (in Trash)", self.ws.title_of(&pid)) } else { self.ws.title_of(&pid) };
-                    let g = ui.painter().text(pos2(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, label, bold(15.0), if exists { p.text } else { p.faint });
+                    let g = ui.painter().text(pos2(r.left() + 28.0, r.center().y), Align2::LEFT_CENTER, label, bold(16.0), if exists { p.text } else { p.faint });
                     ui.painter().hline(g.x_range(), g.bottom(), Stroke::new(1.0, p.border));
                     if resp.clicked() && exists {
                         cx.acts.push(Act::OpenPage(pid));
@@ -961,7 +1039,7 @@ impl App {
         self.apply_pending(&ctx, &b.id.clone(), id, &b.text.clone());
         let focused = focused_id == Some(id);
         let kind = b.kind;
-        let first_line_mid = 3.0 + base.line / 2.0;
+        let first_line_mid = 2.0 + base.line / 2.0;
 
         // Prefix (bullet, number, checkbox).
         match kind {
@@ -979,7 +1057,7 @@ impl App {
                 let bx = Rect::from_center_size(pos2(r.center().x, r.top() + first_line_mid), vec2(16.0, 16.0));
                 if b.checked {
                     ui.painter().rect_filled(bx, 3.0, p.accent);
-                    ui.painter().text(bx.center(), Align2::CENTER_CENTER, "✔", FontId::proportional(12.0), Color32::WHITE);
+                    icons::paint(ui.painter(), bx.center(), Icon::Check, Color32::WHITE);
                 } else {
                     if resp.hovered() {
                         ui.painter().rect_filled(bx, 3.0, p.hover);
@@ -1000,7 +1078,7 @@ impl App {
                 if resp.hovered() {
                     ui.painter().rect_filled(Rect::from_center_size(c, vec2(22.0, 22.0)), 4.0, p.hover);
                 }
-                ui.painter().text(c, Align2::CENTER_CENTER, if b.open { "▾" } else { "▸" }, FontId::proportional(16.0), p.text);
+                icons::paint(ui.painter(), c, if b.open { Icon::ChevronDown } else { Icon::ChevronRight }, p.muted);
                 if resp.clicked() {
                     b.open = !b.open;
                     self.touch();
@@ -1037,7 +1115,7 @@ impl App {
             let mut te = TextEdit::multiline(text)
                 .id(id)
                 .frame(Frame::NONE)
-                .margin(Margin::symmetric(2, 3))
+                .margin(Margin::symmetric(0, 2))
                 .desired_width(f32::INFINITY)
                 .desired_rows(1)
                 .lock_focus(true)
@@ -1277,6 +1355,13 @@ impl App {
                             if resp.hovered() {
                                 ui.painter().rect_filled(r, 4.0, p.hover);
                             }
+                            if m == "link" {
+                                icons::paint(ui.painter(), r.center(), Icon::Link, p.text);
+                                if resp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
+                                    act = Some(Act::WrapRange(block.clone(), m, range));
+                                }
+                                continue;
+                            }
                             let g = ui.painter().text(r.center(), Align2::CENTER_CENTER, label, font, p.text);
                             if m == "~~" {
                                 ui.painter().hline(g.x_range(), g.center().y, Stroke::new(1.0, p.text));
@@ -1358,7 +1443,7 @@ impl App {
                     let enter = take(ctx, Key::Enter, false, false);
                     *sel = (*sel).min(list.len().saturating_sub(1));
 
-                    let hint = if moving.is_some() { "Move page to…" } else if link.is_some() { "Link to page…" } else { "Search pages…" };
+                    let hint = if moving.is_some() { "Move page to" } else if link.is_some() { "Link to page" } else { "Search" };
                     let te = TextEdit::singleline(q)
                         .hint_text(RichText::new(hint).color(p.faint).size(17.0))
                         .font(FontId::proportional(17.0))

@@ -104,6 +104,19 @@ pub(super) fn open_url_pub(url: &str) {
 }
 
 fn open_url(url: &str) {
+    // Files attached to pages (PDFs etc.) live in the assets folder.
+    if let Some(name) = url.strip_prefix("asset:") {
+        let path = model::assets_dir().join(name.replace(['/', '\\'], ""));
+        if path.exists() {
+            #[cfg(windows)]
+            let _ = std::process::Command::new("explorer").arg(&path).spawn();
+            #[cfg(target_os = "macos")]
+            let _ = std::process::Command::new("open").arg(&path).spawn();
+            #[cfg(all(unix, not(target_os = "macos")))]
+            let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+        }
+        return;
+    }
     if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:")) {
         return;
     }
@@ -261,6 +274,7 @@ impl eframe::App for App {
             self.drop_files(dropped);
         }
         self.images.forget_unused(&ctx);
+        self.poll_import();
         let p = pal(ui.visuals().dark_mode);
 
         if !self.ws.settings.noside {
@@ -461,6 +475,9 @@ impl App {
                         };
                         self.ws.settings.theme = Some(next.into());
                         self.mark();
+                    }
+                    if row_button(ui, p, "⤓  Import from Notion…", "").on_hover_text("Choose the .zip from Notion's Export (Markdown & CSV)").clicked() {
+                        self.apply(Act::ImportNotion);
                     }
                     if row_button(ui, p, "🗑  Trash", "").clicked() {
                         self.modal = Some(Modal::Trash { confirm: None });

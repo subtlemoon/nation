@@ -36,16 +36,37 @@ The portable exe can't replace itself, so it just tells you when a new version i
 
 ## Features
 
-- Nested pages in a sidebar tree, with icons, breadcrumbs, duplicate, move, and a Trash with restore
-- Block editor: text, headings 1–3, to-do, bulleted and numbered lists, quote, callout, code, divider, sub-page
+- Nested pages in a sidebar tree, with icons, covers, breadcrumbs, duplicate, move, and a Trash with restore
+- Block editor: text, headings 1–3, to-do, bulleted and numbered lists, toggles, quote, callout, code,
+  divider, simple tables, images, sub-pages, and links to other pages
+- **Databases**, inline or as their own page:
+  - properties: text, number, select, multi-select, status, date (and ranges), checkbox, URL, email,
+    phone, person, relations to other rows, created/edited time
+  - views: table, board (grouped by status or select), list and calendar, each with its own sort,
+    filters and visible properties
+  - every row is a page, with its properties shown at the top
+- **Import from Notion**: choose the .zip from Notion's export and everything comes across (see below)
 - `/` command menu and Markdown shortcuts at the start of a line (`#`, `##`, `###`, `-`, `1.`, `[]`, `>`, ```` ``` ````, `---`)
 - Inline **bold**, *italic*, ~~strike~~, `code` and [links](https://example.com), written as Markdown; the
   symbols hide when you're not editing that line. Select text for a formatting toolbar.
-- Drag blocks by the `⠿` handle; Tab / Shift+Tab to indent
+- Drag blocks by the `⠿` handle; Tab / Shift+Tab to indent; drop image files onto the window
 - Paste Markdown and it becomes blocks; copy any page out as Markdown
 - Quick search across titles and content (Ctrl+K)
 - Light, dark, or follow-system theme
 - Autosaves to one JSON file, written atomically; only one copy of the app can run at a time
+
+## Moving from Notion
+
+1. In Notion: **Settings → General → Export all workspace content**, format **Markdown & CSV**,
+   include everything and subpages. Notion emails you a .zip.
+2. In Nation: **Import from Notion…** at the bottom of the sidebar, and pick that .zip.
+
+Pages, sub-pages, databases (with their rows, properties and values), images, attachments, callouts,
+tables, to-dos and links between pages are imported. Column types are worked out from the values, and
+each database gets table, board and calendar views where they make sense.
+
+Notion's export leaves some things out, so they can't come across: page icons, relation and formula
+columns, saved database views, side-by-side columns (content is kept, one after another) and buttons.
 
 ## Shortcuts
 
@@ -104,6 +125,9 @@ compare the two to decide whether to update.
 - `src/app.rs` — app state and page/block operations.
 - `src/app/keys.rs` — editor keys (Enter splits a block, Backspace merges, arrows move between blocks…).
 - `src/app/view.rs` — drawing: sidebar, page, blocks, menus, search and trash.
+- `src/db.rs`, `src/app/dbview.rs` — databases: properties, values, views, and their UI.
+- `src/import.rs` — the Notion export importer.
+- `src/images.rs`, `src/app/blocks.rs` — images (decoded in the background, unloaded when off screen), tables, covers.
 - `src/update.rs` — the GitHub Releases updater.
 - `installer/installer.nsi` — cargo-packager's NSIS template, changed to put the shortcut directly in the
   Start menu instead of a sub-folder.

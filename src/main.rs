@@ -3,6 +3,7 @@
 mod app;
 mod db;
 mod images;
+mod import;
 mod model;
 mod update;
 

@@ -419,7 +419,7 @@ impl App {
                     match &val { Some(Value::Number(n)) => db::fmt_number(*n), Some(Value::Text(t)) => t.clone(), _ => String::new() }
                 };
                 let before = s.clone();
-                let te = TextEdit::singleline(&mut s).id(id).frame(Frame::NONE).font(FontId::proportional(14.0)).horizontal_align(Align::Max).margin(Margin::symmetric(8, 8));
+                let te = TextEdit::singleline(&mut s).id(id).frame(Frame::NONE).font(FontId::proportional(14.0)).margin(Margin::symmetric(8, 8));
                 let resp = ui.put(r, te);
                 if resp.gained_focus() {
                     let cur = match &val { Some(Value::Number(n)) => db::fmt_number(*n), _ => String::new() };

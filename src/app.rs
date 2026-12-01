@@ -133,6 +133,7 @@ enum Act {
     CopyMd,
     ToggleWide,
     WrapRange(String, &'static str, (usize, usize)),
+    ImportNotion,
     BlockMenu(String, Pos2),
     PageMenu(String, Pos2),
     Emoji(EmojiTarget, Pos2),
@@ -219,6 +220,8 @@ pub struct App {
     db_pop: Option<dbview::DbPop>,
     db_drag: Option<String>,
     images: crate::images::Images,
+    /// A Notion import running in the background.
+    import_job: Option<Arc<std::sync::Mutex<Option<Result<crate::import::Imported, String>>>>>,
     toolbar_rect: Option<Rect>,
     toast: Option<(String, Instant)>,
     title_sent: String,
@@ -249,6 +252,7 @@ impl App {
             db_pop: None,
             db_drag: None,
             images: Default::default(),
+            import_job: None,
             toolbar_rect: None,
             toast: None,
             title_sent: String::new(),
@@ -451,6 +455,55 @@ impl App {
         let end = at + char_len(&link);
         self.focus_block(block, end);
         self.touch();
+    }
+
+    /// Ask for a Notion export (.zip) and import it in the background.
+    fn start_import(&mut self) {
+        if self.import_job.is_some() {
+            return self.toast("An import is already running");
+        }
+        let Some(path) = rfd::FileDialog::new().set_title("Choose your Notion export (.zip)").add_filter("Notion export", &["zip"]).pick_file() else { return };
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let (out, ctx) = (slot.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = crate::import::import(&path, &model::assets_dir());
+            if let Ok(mut o) = out.lock() {
+                *o = Some(res);
+            }
+            ctx.request_repaint();
+        });
+        self.import_job = Some(slot);
+    }
+
+    /// Called every frame: shows progress and adds the imported pages when the import finishes.
+    pub(super) fn poll_import(&mut self) {
+        let Some(job) = &self.import_job else { return };
+        let done = job.lock().ok().and_then(|mut o| o.take());
+        match done {
+            None => {
+                self.toast = Some(("Importing from Notion…".into(), Instant::now()));
+                self.ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            Some(res) => {
+                self.import_job = None;
+                match res {
+                    Ok(imp) => {
+                        let s = &imp.stats;
+                        let msg = format!("Imported {} pages, {} databases ({} rows), {} images", s.pages, s.databases, s.rows, s.images);
+                        for p in imp.pages {
+                            self.ws.pages.insert(p.id.clone(), p);
+                        }
+                        self.ws.root.extend(imp.roots.iter().cloned());
+                        if let Some(first) = imp.roots.first() {
+                            self.open_page(first);
+                        }
+                        self.save_now();
+                        self.toast(&msg);
+                    }
+                    Err(e) => self.toast(&format!("Import failed: {e}")),
+                }
+            }
+        }
     }
 
     fn page_menu(&mut self, id: &str, pos: Pos2) {
@@ -675,6 +728,7 @@ impl App {
                     self.toast("Copied as Markdown");
                 }
             }
+            Act::ImportNotion => self.start_import(),
             Act::ToggleWide => {
                 if let Some(p) = self.cur_page_mut() {
                     p.wide = !p.wide;

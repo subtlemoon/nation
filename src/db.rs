@@ -86,9 +86,6 @@ impl PropKind {
     pub fn has_options(self) -> bool {
         matches!(self, PropKind::Select | PropKind::MultiSelect | PropKind::Status)
     }
-    pub fn read_only(self) -> bool {
-        matches!(self, PropKind::Created | PropKind::Edited)
-    }
 }
 
 /// Option colours, named like Notion's.
@@ -257,9 +254,6 @@ impl Database {
     pub fn prop_mut(&mut self, id: &str) -> Option<&mut Prop> {
         self.props.iter_mut().find(|p| p.id == id)
     }
-    pub fn current_view(&self) -> View {
-        self.views.get(self.view).cloned().unwrap_or_else(|| View::new(ViewKind::Table))
-    }
     /// The property a board groups by: the view's choice, else the first status/select.
     pub fn group_prop(&self, v: &View) -> Option<&Prop> {
         v.by
@@ -326,6 +320,11 @@ pub fn value_text(v: Option<&Value>, titles: &dyn Fn(&str) -> String) -> String 
         Some(Value::Check(b)) => if *b { "Yes".into() } else { "No".into() },
         Some(Value::Options(o)) => o.join(", "),
         Some(Value::Date { start, end }) => match end {
+            // Same-day ranges show the date once: "Sep 23, 2026 8:00 PM → 9:00 PM".
+            Some(e) if e.len() > 10 && start.get(..10) == e.get(..10) => {
+                let end = parse_iso(e).map(|d| d.format("%-I:%M %p").to_string()).unwrap_or_else(|| e.clone());
+                format!("{} → {end}", fmt_date(start))
+            }
             Some(e) if !e.is_empty() => format!("{} → {}", fmt_date(start), fmt_date(e)),
             _ => fmt_date(start),
         },
@@ -357,7 +356,13 @@ pub fn fmt_date(iso: &str) -> String {
 /// Accepts what people (and Notion's CSV export) write: "2026-08-24", "August 24, 2026",
 /// "Aug 24, 2026 3:00 PM", "8/24/2026", "2026/08/24 15:00"…
 pub fn parse_any_date(s: &str) -> Option<NaiveDateTime> {
-    let s = s.trim().trim_end_matches(" (UTC)").trim();
+    // Drop a trailing time-zone note such as "(EDT)" or "(GMT+2)".
+    let s = s.trim();
+    let s = match s.rfind(" (") {
+        Some(i) if s.ends_with(')') => &s[..i],
+        _ => s,
+    }
+    .trim();
     if s.is_empty() {
         return None;
     }
@@ -382,7 +387,7 @@ pub fn parse_any_date(s: &str) -> Option<NaiveDateTime> {
 /// Parse a date written by a person or by Notion into our ISO form (keeping the time if given).
 pub fn to_iso(s: &str) -> Option<String> {
     let d = parse_any_date(s)?;
-    let has_time = s.contains(':');
+    let has_time = s.split(" (").next().unwrap_or(s).contains(':');
     Some(if has_time { d.format("%Y-%m-%dT%H:%M").to_string() } else { d.format("%Y-%m-%d").to_string() })
 }
 
@@ -431,6 +436,8 @@ mod tests {
         assert_eq!(fmt_date("2025-08-24"), "Aug 24, 2025");
         assert_eq!(month_grid(2026, 12).len(), 42);
         assert!(to_iso("not a date").is_none());
+        assert_eq!(to_iso("August 11, 2024 11:30 PM (EDT)").as_deref(), Some("2024-08-11T23:30"));
+        assert_eq!(to_iso("January 23, 2024 10:00 AM (GMT+2)").as_deref(), Some("2024-01-23T10:00"));
     }
 
     #[test]

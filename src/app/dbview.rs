@@ -42,6 +42,17 @@ fn prop_icon(k: PropKind) -> Icon {
 }
 
 /// An emoji icon followed by a space, or nothing when the page has none.
+/// A quiet 32px "Load more" row under a view that holds more rows than it shows.
+fn load_more(ui: &mut Ui, p: &Pal, hidden: usize) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().min(320.0), 32.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 6.0, p.hover);
+    }
+    icons::paint(ui.painter(), pos2(r.left() + 16.0, r.center().y), Icon::ArrowDown, p.muted);
+    ui.painter().text(pos2(r.left() + 28.0, r.center().y), Align2::LEFT_CENTER, "Load more", FontId::proportional(14.0), p.muted);
+    resp.on_hover_text(format!("{hidden} more"))
+}
+
 fn emoji_prefix(icon: &str) -> String {
     if icon.is_empty() { String::new() } else { format!("{icon} ") }
 }
@@ -155,7 +166,7 @@ impl App {
     }
 
     fn prop_name(db: &Database, id: &str) -> String {
-        if id == "title" { "Name".into() } else { db.prop(id).map(|p| p.name.clone()).unwrap_or_else(|| "?".into()) }
+        if id == "title" { db.title_name() } else { db.prop(id).map(|p| p.name.clone()).unwrap_or_else(|| "?".into()) }
     }
 
     pub(super) fn view_rows(&self, dbid: &str, db: &Database, v: &View) -> Vec<String> {
@@ -366,13 +377,25 @@ impl App {
             });
         });
         ui.add_space(2.0);
-        let rows = self.view_rows(&src, &sdb, &v);
+        let all_rows = self.view_rows(&src, &sdb, &v);
+        // Inline views load 10 rows (25 cards) at a time like Notion, so one long table
+        // doesn't bury the rest of the page. Full-page databases show everything.
+        let limit_id = Id::unique(("db-limit", self.vctx.clone(), v.id.clone()));
+        let step = if v.kind == ViewKind::Gallery { 25 } else { 10 };
+        let limited = inline && matches!(v.kind, ViewKind::Table | ViewKind::List | ViewKind::Gallery);
+        let limit = if limited { ui.data(|d| d.get_temp::<usize>(limit_id)).unwrap_or(step) } else { usize::MAX };
+        let rows: Vec<String> = all_rows.iter().take(limit).cloned().collect();
         match v.kind {
             ViewKind::Table => self.table_view(ui, p, &src, &sdb, &v, &rows),
             ViewKind::Board => self.board_view(ui, p, &src, &sdb, &v, &rows),
             ViewKind::List => self.list_view(ui, p, &src, &sdb, &v, &rows),
             ViewKind::Calendar => self.calendar_view(ui, p, &src, &sdb, &v, &rows),
             ViewKind::Gallery => self.gallery_view(ui, p, &src, &sdb, &v, &rows),
+        }
+        if all_rows.len() > rows.len() {
+            if load_more(ui, p, all_rows.len() - rows.len()).clicked() {
+                ui.data_mut(|d| d.insert_temp(limit_id, limit + step * 5));
+            }
         }
         // Views are stored with the block's database, even when they show another one.
         let _ = dbid;
@@ -416,7 +439,7 @@ impl App {
                 if resp.hovered() {
                     painter.rect_filled(r, 0.0, p.hover);
                 }
-                let (ic, name) = match pr { Some(pr) => (prop_icon(pr.kind), pr.name.clone()), None => (Icon::Text, "Name".to_string()) };
+                let (ic, name) = match pr { Some(pr) => (prop_icon(pr.kind), pr.name.clone()), None => (Icon::Text, db.title_name()) };
                 icons::paint(ui.painter(), pos2(r.left() + 16.0, r.center().y), ic, p.faint);
                 ui.painter_at(r.shrink(2.0)).text(pos2(r.left() + 28.0, r.center().y), Align2::LEFT_CENTER, name, FontId::proportional(14.0), p.muted);
                 painter.vline(r.right(), r.y_range(), Stroke::new(1.0, p.border));
@@ -571,7 +594,7 @@ impl App {
                 let mut s = if focused {
                     ui.data(|d| d.get_temp::<String>(buf_id)).unwrap_or_default()
                 } else {
-                    match &val { Some(Value::Number(n)) => db::fmt_number(*n), Some(Value::Text(t)) => t.clone(), _ => String::new() }
+                    match &val { Some(Value::Number(n)) if focused => db::fmt_number(*n), Some(Value::Number(n)) => db::fmt_prop_number(prop, *n), Some(Value::Text(t)) => t.clone(), _ => String::new() }
                 };
                 let before = s.clone();
                 let te = TextEdit::singleline(&mut s).id(id).frame(Frame::NONE).font(FontId::proportional(14.0)).margin(Margin::symmetric(8, 8));
@@ -720,8 +743,13 @@ impl App {
                             }
                             ui.label(RichText::new(items.len().to_string()).color(p.faint).size(13.0));
                         });
-                        for row in items {
+                        let gid = Id::unique(("board-limit", self.vctx.clone(), v.id.clone(), g.clone()));
+                        let limit = ui.data(|d| d.get_temp::<usize>(gid)).unwrap_or(25);
+                        for row in items.iter().take(limit) {
                             self.card(ui, p, row, &shown, dark);
+                        }
+                        if items.len() > limit && load_more(ui, p, items.len() - limit).clicked() {
+                            ui.data_mut(|d| d.insert_temp(gid, limit + 50));
                         }
                         let r = ui.add(egui::Label::new(RichText::new("+  New").color(p.faint).size(13.5)).sense(Sense::click()));
                         if r.clicked() {
@@ -780,7 +808,7 @@ impl App {
                         }
                     } else {
                         let titles = |x: &str| self.ws.title_of(x);
-                        ui.label(RichText::new(db::value_text(Some(v), &titles)).size(12.5).color(p.muted));
+                        ui.label(RichText::new(db::prop_text(pr, Some(v), &titles)).size(12.5).color(p.muted));
                     }
                 }
             })
@@ -820,7 +848,7 @@ impl App {
                 if v.is_empty() {
                     continue;
                 }
-                let t = if pr.kind.has_options() { v.options().join(", ") } else { let titles = |x: &str| self.ws.title_of(x); db::value_text(Some(v), &titles) };
+                let t = if pr.kind.has_options() { v.options().join(", ") } else { let titles = |x: &str| self.ws.title_of(x); db::prop_text(pr, Some(v), &titles) };
                 let g = ui.painter().layout_no_wrap(t.clone(), FontId::proportional(13.0), p.muted);
                 x -= g.size().x;
                 if pr.kind.has_options() {
@@ -1040,7 +1068,7 @@ impl App {
                                     }
                                 } else {
                                     let titles = |x: &str| self.ws.title_of(x);
-                                    let text = db::value_text(Some(val), &titles);
+                                    let text = db::prop_text(pr, Some(val), &titles);
                                     ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p.muted)).truncate());
                                 }
                             }
@@ -1582,7 +1610,7 @@ impl App {
                 *section = if section.as_deref() == Some("sort") { None } else { Some("sort".into()) };
             }
             if section.as_deref() == Some("sort") {
-                let mut opts: Vec<(String, String)> = vec![("title".into(), "Name".into())];
+                let mut opts: Vec<(String, String)> = vec![("title".into(), db.title_name())];
                 opts.extend(db.props.iter().map(|x| (x.id.clone(), x.name.clone())));
                 if menu_row(ui, p, "—", "None", None, false, false, v.sort.is_none()).clicked() {
                     v.sort = None;
@@ -1599,7 +1627,7 @@ impl App {
             ui.add_space(6.0);
             ui.label(RichText::new("  Filters").size(12.0).color(p.faint));
             let mut remove = None;
-            let mut props: Vec<(String, String)> = vec![("title".into(), "Name".into())];
+            let mut props: Vec<(String, String)> = vec![("title".into(), db.title_name())];
             props.extend(db.props.iter().map(|x| (x.id.clone(), x.name.clone())));
             for (i, f) in v.filters.iter_mut().enumerate() {
                 ui.horizontal(|ui| {

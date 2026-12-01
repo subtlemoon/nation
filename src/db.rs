@@ -114,6 +114,9 @@ pub struct Prop {
     /// For relations: the database page the linked rows live in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// Numbers: a currency symbol shown before the figure ("$" → "$1,698.10").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
 }
 
 impl Prop {
@@ -283,11 +286,17 @@ pub struct Database {
     /// Views belonging to individual database blocks, keyed by block id.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub linked: std::collections::BTreeMap<String, Linked>,
+    /// The title column's name ("Expense", "Task name"); "Name" when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 impl Database {
     pub fn new() -> Self {
-        Database { props: vec![Prop::new("Tags", PropKind::MultiSelect)], views: vec![View::new(ViewKind::Table)], view: 0, linked: Default::default() }
+        Database { props: vec![Prop::new("Tags", PropKind::MultiSelect)], views: vec![View::new(ViewKind::Table)], view: 0, linked: Default::default(), title: None }
+    }
+    pub fn title_name(&self) -> String {
+        self.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Name".into())
     }
     pub fn prop(&self, id: &str) -> Option<&Prop> {
         self.props.iter().find(|p| p.id == id)
@@ -352,6 +361,14 @@ impl Value {
     }
 }
 
+/// A value as its property shows it (currency for dollar columns).
+pub fn prop_text(p: &Prop, v: Option<&Value>, titles: &dyn Fn(&str) -> String) -> String {
+    match v {
+        Some(Value::Number(n)) => fmt_prop_number(p, *n),
+        _ => value_text(v, titles),
+    }
+}
+
 /// Plain-text rendering of a value (for search, sorting, filters and Markdown export).
 pub fn value_text(v: Option<&Value>, titles: &dyn Fn(&str) -> String) -> String {
     match v {
@@ -371,6 +388,22 @@ pub fn value_text(v: Option<&Value>, titles: &dyn Fn(&str) -> String) -> String 
         },
         Some(Value::Pages(p)) => p.iter().map(|id| titles(id)).collect::<Vec<_>>().join(", "),
     }
+}
+
+/// A number as its property shows it: "$1,698.10" for a dollar column, "10.5" otherwise.
+pub fn fmt_prop_number(p: &Prop, n: f64) -> String {
+    let Some(c) = &p.currency else { return fmt_number(n) };
+    let neg = n < 0.0;
+    let s = format!("{:.2}", n.abs());
+    let (int, frac) = s.split_once('.').unwrap_or((&s, "00"));
+    let mut grouped = String::new();
+    for (i, ch) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    format!("{}{c}{grouped}.{frac}", if neg { "-" } else { "" })
 }
 
 pub fn fmt_number(n: f64) -> String {
@@ -487,5 +520,20 @@ mod tests {
         assert_eq!(convert(&Value::Text("$1,200".into()), PropKind::Number, &t), Some(Value::Number(1200.0)));
         assert_eq!(convert(&Value::Text("a, b".into()), PropKind::MultiSelect, &t), Some(Value::Options(vec!["a".into(), "b".into()])));
         assert_eq!(convert(&Value::Options(vec!["x".into()]), PropKind::Text, &t), Some(Value::Text("x".into())));
+    }
+}
+
+#[cfg(test)]
+mod money_tests {
+    use super::*;
+
+    #[test]
+    fn dollars() {
+        let mut p = Prop::new("Amount", PropKind::Number);
+        assert_eq!(fmt_prop_number(&p, 1698.1), "1698.1");
+        p.currency = Some("$".into());
+        assert_eq!(fmt_prop_number(&p, 1698.1), "$1,698.10");
+        assert_eq!(fmt_prop_number(&p, 10.99), "$10.99");
+        assert_eq!(fmt_prop_number(&p, -1234567.0), "-$1,234,567.00");
     }
 }

@@ -356,6 +356,13 @@ impl<'a> Builder<'a> {
             let kind = infer_kind(name, &vals);
             let mut p = Prop::new(name, kind);
             p.options.clear();
+            // "$10.99" columns keep their currency.
+            if kind == PropKind::Number {
+                let filled: Vec<&&str> = vals.iter().filter(|v| !v.is_empty()).collect();
+                if !filled.is_empty() && filled.iter().all(|v| v.starts_with('$') || v.starts_with("-$")) {
+                    p.currency = Some("$".into());
+                }
+            }
             if kind.has_options() {
                 let mut seen: Vec<String> = vec![];
                 for v in &vals {
@@ -430,7 +437,8 @@ impl<'a> Builder<'a> {
             views.push(v);
         }
         let page = self.pages.get_mut(&db_id).unwrap();
-        page.db = Some(Database { props, views, view: 0, linked: Default::default() });
+        let title = headers.first().cloned().filter(|t| !t.is_empty());
+        page.db = Some(Database { props, views, view: 0, linked: Default::default(), title });
         page.children = order;
         page.blocks.clear();
         headers.into_iter().collect()
@@ -1016,9 +1024,9 @@ mod tests {
         }
         for p in imp.pages.iter().filter(|p| p.db.is_some()) {
             let db = p.db.as_ref().unwrap();
-            println!("DB {:?}: {}", p.title, db.props.iter().map(|x| format!("{}={:?}", x.name, x.kind)).collect::<Vec<_>>().join(", "));
+            println!("DB {:?} (title {:?}): {}", p.title, db.title_name(), db.props.iter().map(|x| format!("{}={:?}{}{}", x.name, x.kind, x.currency.as_deref().unwrap_or(""), if x.options.is_empty() { String::new() } else { format!("[{}]", x.options.iter().map(|o| o.name.as_str()).collect::<Vec<_>>().join("|")) })).collect::<Vec<_>>().join(", "));
         }
-        for title in ["Purdue", "Finance", "Home"] {
+        for title in ["Purdue", "Finance", "Home", "Flightroom"] {
             let Some(pg) = imp.pages.iter().find(|p| p.title == title && p.parent.is_none()) else { continue };
             println!("== {title} icon={:?} wide={}", pg.icon, pg.wide);
             for b in &pg.blocks {
@@ -1053,6 +1061,10 @@ pub(crate) struct Layout {
     block_views: HashMap<String, Vec<BlockViews>>,
     db_views: HashMap<String, Vec<LView>>,
     relations: HashMap<String, Vec<RelSpec>>,
+    /// Databases that Notion shows as a page link, not a table (inline="false").
+    page_dbs: Vec<String>,
+    /// Option order per database and property, including options no row uses yet.
+    options: HashMap<String, HashMap<String, Vec<String>>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1153,6 +1165,30 @@ impl<'a> Builder<'a> {
     }
 
     fn apply_layout(&mut self, l: &Layout) {
+        // Full-page databases appear on their parent page as links.
+        let page_dbs: HashSet<String> = l.page_dbs.iter().filter_map(|n| self.our(n)).collect();
+        for page in self.pages.values_mut() {
+            for b in page.blocks.iter_mut() {
+                if b.kind == Kind::Database && b.page.as_ref().is_some_and(|x| page_dbs.contains(x)) {
+                    b.kind = Kind::Page;
+                }
+            }
+        }
+        // Option order (Notion keeps it; the export only shows the ones in use).
+        for (db_nid, props) in &l.options {
+            let Some(dbid) = self.our(db_nid) else { continue };
+            let Some(db) = self.pages.get_mut(&dbid).and_then(|p| p.db.as_mut()) else { continue };
+            for (name, order) in props {
+                let Some(pr) = db.props.iter_mut().find(|x| x.name.eq_ignore_ascii_case(name)) else { continue };
+                let mut out = vec![];
+                for (i, o) in order.iter().enumerate() {
+                    let existing = pr.options.iter().position(|x| &x.name == o).map(|j| pr.options.remove(j));
+                    out.push(existing.unwrap_or_else(|| db::opt(o, &option_color(o, i))));
+                }
+                out.append(&mut pr.options);
+                pr.options = out;
+            }
+        }
         // Relations first: views below may filter on them.
         for (db_nid, specs) in &l.relations {
             let Some(dbid) = self.our(db_nid) else { continue };

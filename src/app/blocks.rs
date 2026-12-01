@@ -183,6 +183,39 @@ impl App {
         }
     }
 
+    /// A row of button blocks. A button opens a page, or adds a row to a database and opens it.
+    pub(super) fn button_row(&mut self, ui: &mut Ui, p: &Pal, buttons: &[Block], cx: &mut super::view::RowCx) {
+        let _ = cx;
+        Frame::new().inner_margin(Margin { left: 24, right: 0, top: 4, bottom: 4 }).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            for b in buttons {
+                let label = format!("{}  {}", if b.new_row { "⊕" } else { "↗" }, b.text);
+                let resp = ui.add(egui::Button::new(RichText::new(label).size(13.5).color(p.text)).fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(6.0));
+                let target = b.page.clone().unwrap_or_default();
+                if resp.clicked() && self.ws.pages.contains_key(&target) {
+                    if b.new_row && self.ws.is_db(&target) {
+                        let id = self.ws.new_row(&target, "");
+                        self.open_page(&id);
+                        self.pending = Some(Pending { target: TITLE.into(), a: 0, b: 0 });
+                        self.mark();
+                    } else {
+                        self.open_page(&target);
+                    }
+                }
+                let id = b.id.clone();
+                resp.context_menu(|ui| {
+                    if ui.button("Delete button").clicked() {
+                        self.blocks().retain(|x| x.id != id);
+                        self.touch();
+                        ui.close();
+                    }
+                });
+            }
+        });
+        });
+    }
+
     /// The banner at the top of a page with a cover image.
     pub(super) fn cover_ui(&mut self, ui: &mut Ui, p: &Pal, cur: &str) {
         let Some(src) = self.ws.pages[cur].cover.clone() else { return };

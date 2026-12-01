@@ -218,6 +218,9 @@ pub struct App {
     focus: Option<FocusInfo>,
     toolbar: Option<(String, Pos2, (usize, usize))>,
     db_pop: Option<dbview::DbPop>,
+    /// The database block being drawn or edited (its own views apply), and the one a popup is for.
+    vctx: Option<String>,
+    pop_block: Option<String>,
     db_drag: Option<String>,
     images: crate::images::Images,
     /// A Notion import running in the background.
@@ -250,6 +253,8 @@ impl App {
             focus: None,
             toolbar: None,
             db_pop: None,
+            vctx: None,
+            pop_block: None,
             db_drag: None,
             images: Default::default(),
             import_job: None,
@@ -542,6 +547,40 @@ impl App {
         let n = char_len(&b.text);
         self.focus_block(id, n);
         self.touch();
+    }
+
+    /// Insert `n` side-by-side columns (each with an empty line) at block `i`.
+    fn insert_columns(&mut self, i: usize, n: usize) {
+        let b = &self.blocks()[i];
+        let empty = b.kind.is_text() && b.text.trim().is_empty();
+        let indent = b.indent;
+        let mut new = vec![];
+        let mut first = None;
+        for _ in 0..n {
+            let mut c = Block::new(Kind::Column, "");
+            c.ratio = Some(1.0);
+            c.indent = indent;
+            new.push(c);
+            let mut line = Block::new(Kind::P, "");
+            line.indent = indent;
+            first.get_or_insert(line.id.clone());
+            new.push(line);
+        }
+        new.push(Block::new(Kind::ColumnEnd, ""));
+        let blocks = self.blocks();
+        let at = if empty {
+            blocks.remove(i);
+            i
+        } else {
+            i + 1
+        };
+        for (k, b) in new.into_iter().enumerate() {
+            blocks.insert(at + k, b);
+        }
+        self.touch();
+        if let Some(f) = first {
+            self.focus_block(&f, 0);
+        }
     }
 
     /// Insert a non-text block after block `i` (or replace it if it's an empty text block).

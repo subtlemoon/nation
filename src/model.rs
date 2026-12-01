@@ -31,6 +31,12 @@ pub enum Kind {
     Image,
     /// An inline database: shows the database page `Block::page` in place.
     Database,
+    /// Starts a column (width share in `Block::ratio`). Columns run until the next `Column` or a
+    /// `ColumnEnd`, which closes the group.
+    Column,
+    ColumnEnd,
+    /// A button: opens `Block::page`, or adds a row to that database when `Block::new_row` is set.
+    Button,
     /// Plain text. Also used for any type this version doesn't know.
     #[default]
     #[serde(other)]
@@ -39,7 +45,7 @@ pub enum Kind {
 
 impl Kind {
     pub fn is_text(self) -> bool {
-        !matches!(self, Kind::Divider | Kind::Page | Kind::Table | Kind::Image | Kind::Database)
+        !matches!(self, Kind::Divider | Kind::Page | Kind::Table | Kind::Image | Kind::Database | Kind::Column | Kind::ColumnEnd | Kind::Button)
     }
     /// List-like blocks continue onto the next line when you press Enter.
     pub fn continues(self) -> bool {
@@ -75,6 +81,8 @@ pub const TYPES: &[TypeInfo] = &[
     TypeInfo { kind: Kind::Toggle, name: "Toggle list", glyph: "▸", desc: "Hide content inside a toggle", keywords: "toggle collapse fold details" },
     TypeInfo { kind: Kind::Table, name: "Table", glyph: "⊞", desc: "A simple table of text", keywords: "table grid simple" },
     TypeInfo { kind: Kind::Image, name: "Image", glyph: "🖼", desc: "Add an image from your computer", keywords: "image picture photo media" },
+    TypeInfo { kind: Kind::Column, name: "2 columns", glyph: "◫", desc: "Put blocks side by side", keywords: "columns column layout side two 2" },
+    TypeInfo { kind: Kind::Column, name: "3 columns", glyph: "▥", desc: "Three columns side by side", keywords: "columns column layout three 3" },
     TypeInfo { kind: Kind::Database, name: "Database – inline", glyph: "▦", desc: "A table, board or calendar in this page", keywords: "database table board calendar inline" },
     TypeInfo { kind: Kind::Page, name: FULL_PAGE_DB, glyph: "▤", desc: "A database on its own page", keywords: "database full page table board" },
     TypeInfo { kind: Kind::P, name: LINK_TO_PAGE, glyph: "↗", desc: "Link to another page", keywords: "link mention page reference @" },
@@ -114,6 +122,12 @@ pub struct Block {
     /// Image: file name inside the `assets` folder (or an absolute path / URL).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub src: Option<String>,
+    /// Column: its share of the width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<f32>,
+    /// Button: add a row to the database in `page` instead of opening it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub new_row: bool,
 }
 
 impl Block {
@@ -179,6 +193,10 @@ pub fn uid() -> String {
 }
 
 pub fn data_dir() -> PathBuf {
+    // A separate folder for testing, so a test copy never touches your real notes.
+    if let Some(d) = std::env::var_os("NATION_DATA_DIR") {
+        return PathBuf::from(d);
+    }
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("XDG_DATA_HOME"))
         .map(PathBuf::from)
@@ -748,6 +766,8 @@ pub fn to_markdown(ws: &Workspace, p: &Page) -> String {
             Kind::Divider => "---".into(),
             Kind::Page => format!("[{}]()", b.page.as_deref().map(|x| ws.title_of(x)).unwrap_or_default()),
             Kind::Toggle => format!("- {t}"),
+            Kind::Column | Kind::ColumnEnd => continue,
+            Kind::Button => format!("[{t}]"),
             Kind::Image => format!("![]({})", b.src.as_deref().unwrap_or("")),
             Kind::Table => {
                 let mut md = String::new();

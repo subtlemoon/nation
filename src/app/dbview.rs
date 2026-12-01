@@ -7,6 +7,14 @@ use crate::db::{self, Database, Filter, FilterOp, Prop, PropKind, Value, View, V
 use chrono::Datelike;
 use egui::{RichText, ScrollArea};
 
+/// The files of a Files value ("a.png, b.pdf", optionally written as asset:… links).
+pub(super) fn files_of(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::Text(s)) => s.split(',').map(|x| x.trim().trim_start_matches("asset:").to_string()).filter(|x| !x.is_empty()).collect(),
+        _ => vec![],
+    }
+}
+
 pub(super) enum DbPop {
     /// Editing a select / multi-select / status / date / relation cell.
     Cell { row: String, prop: String, pos: Pos2, query: String, first: bool, month: Option<(i32, u32)> },
@@ -68,6 +76,39 @@ impl App {
         self.ws.pages.get_mut(dbid).and_then(|p| p.db.as_mut())
     }
 
+    /// The views being shown: those of the database block being drawn/edited (`self.vctx`) if it
+    /// has its own, else the database's.
+    fn views_of(&self, dbid: &str) -> (Vec<View>, usize) {
+        let Some(d) = self.ws.pages.get(dbid).and_then(|p| p.db.as_ref()) else { return (vec![], 0) };
+        match self.vctx.as_ref().and_then(|b| d.linked.get(b)) {
+            Some(l) => (l.views.clone(), l.view),
+            None => (d.views.clone(), d.view),
+        }
+    }
+
+    fn views_mut(&mut self, dbid: &str) -> Option<(&mut Vec<View>, &mut usize)> {
+        let block = self.vctx.clone();
+        let d = self.ws.pages.get_mut(dbid).and_then(|p| p.db.as_mut())?;
+        match block {
+            Some(b) if d.linked.contains_key(&b) => {
+                let l = d.linked.get_mut(&b).unwrap();
+                Some((&mut l.views, &mut l.view))
+            }
+            _ => Some((&mut d.views, &mut d.view)),
+        }
+    }
+
+    /// Change the view currently shown.
+    fn edit_view(&mut self, dbid: &str, f: impl FnOnce(&mut View)) {
+        if let Some((views, vi)) = self.views_mut(dbid) {
+            let i = (*vi).min(views.len().saturating_sub(1));
+            if let Some(v) = views.get_mut(i) {
+                f(v);
+            }
+        }
+        self.mark();
+    }
+
     pub(super) fn set_value(&mut self, row: &str, prop: &str, v: Option<Value>) {
         if let Some(r) = self.ws.pages.get_mut(row) {
             match v {
@@ -111,6 +152,31 @@ impl App {
                     FilterOp::NotContains => !t.contains(&val),
                     FilterOp::IsEmpty => t.trim().is_empty() || t == "no",
                     FilterOp::IsNotEmpty => !(t.trim().is_empty() || t == "no"),
+                    FilterOp::AnyOf => val.split(',').map(str::trim).filter(|x| !x.is_empty()).any(|x| t == x || opts.iter().any(|o| o == x)),
+                    FilterOp::Today | FilterOp::ThisWeek | FilterOp::ThisMonth => {
+                        let today = db::today();
+                        let (lo, hi) = match f.op {
+                            FilterOp::Today => (today, today),
+                            FilterOp::ThisWeek => {
+                                let s = today - chrono::Duration::days(today.weekday().num_days_from_sunday() as i64);
+                                (s, s + chrono::Duration::days(6))
+                            }
+                            _ => {
+                                let s = today.with_day(1).unwrap_or(today);
+                                let next = if s.month() == 12 { s.with_year(s.year() + 1).and_then(|d| d.with_month(1)) } else { s.with_month(s.month() + 1) };
+                                (s, next.map(|n| n - chrono::Duration::days(1)).unwrap_or(s))
+                            }
+                        };
+                        // A date (or date range) overlapping the period.
+                        match self.ws.pages[r].props.get(&f.prop) {
+                            Some(Value::Date { start, end }) => {
+                                let a = db::parse_iso(start).map(|d| d.date());
+                                let b = end.as_deref().and_then(db::parse_iso).map(|d| d.date()).or(a);
+                                matches!((a, b), (Some(a), Some(b)) if a <= hi && b >= lo)
+                            }
+                            _ => false,
+                        }
+                    }
                 }
             });
         }
@@ -152,17 +218,31 @@ impl App {
 
     // ---- the database block / page -------------------------------------------------------------
 
-    pub(super) fn db_view(&mut self, ui: &mut Ui, p: &Pal, dbid: &str, inline: bool) {
-        let Some(mut db) = self.db_of(dbid) else {
+    /// A database's views. `block` is the database block on a page (its own views, if it has
+    /// them), or None for the database's own page.
+    pub(super) fn db_view(&mut self, ui: &mut Ui, p: &Pal, dbid: &str, inline: bool, block: Option<&str>) {
+        let prev = std::mem::replace(&mut self.vctx, block.map(String::from));
+        self.db_view_inner(ui, p, dbid, inline);
+        self.vctx = prev;
+    }
+
+    fn db_view_inner(&mut self, ui: &mut Ui, p: &Pal, dbid: &str, inline: bool) {
+        let Some(db) = self.db_of(dbid) else {
             ui.label(RichText::new("This database was deleted.").color(p.faint));
             return;
         };
-        if db.views.is_empty() {
-            db.views.push(View::new(ViewKind::Table));
-            self.db_mut(dbid).unwrap().views = db.views.clone();
+        let (mut views, vi) = self.views_of(dbid);
+        if views.is_empty() {
+            views.push(View::new(ViewKind::Table));
+            if let Some((vs, _)) = self.views_mut(dbid) {
+                *vs = views.clone();
+            }
         }
-        let vi = db.view.min(db.views.len() - 1);
-        let v = db.views[vi].clone();
+        let vi = vi.min(views.len() - 1);
+        let v = views[vi].clone();
+        // A view can show another database's rows.
+        let src = v.source.clone().filter(|s| self.ws.is_db(s)).unwrap_or_else(|| dbid.to_string());
+        let sdb = if src == dbid { db.clone() } else { self.db_of(&src).unwrap_or_else(|| db.clone()) };
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
 
         if inline {
@@ -176,7 +256,7 @@ impl App {
 
         // View tabs and toolbar.
         ui.horizontal(|ui| {
-            for (i, view) in db.views.iter().enumerate() {
+            for (i, view) in views.iter().enumerate() {
                 let on = i == vi;
                 let text = RichText::new(format!("{} {}", view.kind.glyph(), view.name)).size(13.5).color(if on { p.text } else { p.muted });
                 let r = ui.add(egui::Label::new(if on { text.strong() } else { text }).sense(Sense::click()));
@@ -186,8 +266,8 @@ impl App {
                 if r.clicked() {
                     if on {
                         self.open_db_pop(DbPop::View { db: dbid.into(), pos: r.rect.left_bottom() + vec2(0.0, 6.0), section: None });
-                    } else if let Some(d) = self.db_mut(dbid) {
-                        d.view = i;
+                    } else if let Some((_, cur)) = self.views_mut(dbid) {
+                        *cur = i;
                         self.mark();
                     }
                 }
@@ -195,10 +275,10 @@ impl App {
             }
             let add = ui.add(egui::Label::new(RichText::new("+").size(16.0).color(p.faint)).sense(Sense::click())).on_hover_text("Add a view");
             if add.clicked() {
-                if let Some(d) = self.db_mut(dbid) {
-                    let kind = ViewKind::ALL.iter().copied().find(|k| !d.views.iter().any(|x| x.kind == *k)).unwrap_or(ViewKind::Table);
-                    d.views.push(View::new(kind));
-                    d.view = d.views.len() - 1;
+                if let Some((vs, cur)) = self.views_mut(dbid) {
+                    let kind = ViewKind::ALL.iter().copied().find(|k| !vs.iter().any(|x| x.kind == *k)).unwrap_or(ViewKind::Table);
+                    vs.push(View::new(kind));
+                    *cur = vs.len() - 1;
                     self.mark();
                     self.open_db_pop(DbPop::View { db: dbid.into(), pos: add.rect.left_bottom() + vec2(0.0, 6.0), section: None });
                 }
@@ -206,14 +286,14 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let new = egui::Button::new(RichText::new("New").color(Color32::WHITE).size(13.0)).fill(p.accent);
                 if ui.add(new).clicked() {
-                    self.add_row(dbid, vec![]);
+                    self.add_row(&src, vec![]);
                 }
                 let mut label = String::from("⚙ View");
                 if !v.filters.is_empty() {
                     label = format!("⚙ View · {} filter{}", v.filters.len(), if v.filters.len() == 1 { "" } else { "s" });
                 }
                 if let Some((s, desc)) = &v.sort {
-                    label.push_str(&format!(" · {} {}", Self::prop_name(&db, s), if *desc { "↓" } else { "↑" }));
+                    label.push_str(&format!(" · {} {}", Self::prop_name(&sdb, s), if *desc { "↓" } else { "↑" }));
                 }
                 let r = ui.add(egui::Label::new(RichText::new(label).size(13.0).color(p.muted)).sense(Sense::click()));
                 if r.clicked() {
@@ -222,18 +302,23 @@ impl App {
             });
         });
         ui.add_space(2.0);
-        let rows = self.view_rows(dbid, &db, &v);
+        let rows = self.view_rows(&src, &sdb, &v);
         match v.kind {
-            ViewKind::Table => self.table_view(ui, p, dbid, &db, &v, &rows),
-            ViewKind::Board => self.board_view(ui, p, dbid, &db, &v, &rows),
-            ViewKind::List => self.list_view(ui, p, dbid, &db, &v, &rows),
-            ViewKind::Calendar => self.calendar_view(ui, p, dbid, &db, &v, &rows),
+            ViewKind::Table => self.table_view(ui, p, &src, &sdb, &v, &rows),
+            ViewKind::Board => self.board_view(ui, p, &src, &sdb, &v, &rows),
+            ViewKind::List => self.list_view(ui, p, &src, &sdb, &v, &rows),
+            ViewKind::Calendar => self.calendar_view(ui, p, &src, &sdb, &v, &rows),
+            ViewKind::Gallery => self.gallery_view(ui, p, &src, &sdb, &v, &rows),
         }
+        // Views are stored with the block's database, even when they show another one.
+        let _ = dbid;
     }
 
     fn open_db_pop(&mut self, pop: DbPop) {
+        let block = self.vctx.clone();
         self.close_popups();
         self.db_pop = Some(pop);
+        self.pop_block = block;
         self.popup_born = self.frame;
     }
 
@@ -328,13 +413,17 @@ impl App {
     }
 
     fn set_sort(&mut self, dbid: &str, sort: Option<(String, bool)>) {
-        if let Some(d) = self.db_mut(dbid) {
-            let vi = d.view.min(d.views.len().saturating_sub(1));
-            if let Some(v) = d.views.get_mut(vi) {
-                v.sort = sort;
-            }
+        let owner = self.view_owner(dbid);
+        self.edit_view(&owner, |v| v.sort = sort);
+    }
+
+    /// The database whose views are being shown: the block's database when drawing a block
+    /// (whose view may show another source), else `dbid`.
+    fn view_owner(&self, dbid: &str) -> String {
+        match &self.vctx {
+            Some(b) => self.ws.pages.iter().find(|(_, p)| p.db.as_ref().is_some_and(|d| d.linked.contains_key(b))).map(|(k, _)| k.clone()).unwrap_or_else(|| dbid.to_string()),
+            None => dbid.to_string(),
         }
-        self.mark();
     }
 
     /// The row title, editable in place, with an "Open" button on hover.
@@ -491,6 +580,24 @@ impl App {
                 }
                 if resp.clicked() {
                     self.open_db_pop(DbPop::Cell { row: row.into(), prop: prop.id.clone(), pos: r.left_bottom(), query: String::new(), first: true, month: None });
+                }
+            }
+            PropKind::Files => {
+                let files = files_of(val.as_ref());
+                let resp = ui.interact(r, id, Sense::click());
+                if resp.hovered() {
+                    painter.rect_filled(r, 0.0, p.hover);
+                }
+                let label = match files.len() {
+                    0 => String::new(),
+                    1 => "📎 1 file".into(),
+                    n => format!("📎 {n} files"),
+                };
+                painter.text(left, Align2::LEFT_CENTER, label, FontId::proportional(13.5), p.muted);
+                if resp.clicked() {
+                    if let Some(f) = files.first() {
+                        super::view::open_url_pub(&format!("asset:{f}"));
+                    }
                 }
             }
             PropKind::Created | PropKind::Edited => {
@@ -707,11 +814,8 @@ impl App {
             });
         });
         if let Some((ny, nm)) = set_month {
-            if let Some(d) = self.db_mut(dbid) {
-                let vi = d.view.min(d.views.len() - 1);
-                d.views[vi].month = Some(format!("{ny:04}-{nm:02}"));
-            }
-            self.mark();
+            let owner = self.view_owner(dbid);
+            self.edit_view(&owner, |v| v.month = Some(format!("{ny:04}-{nm:02}")));
         }
         let days = db::month_grid(y, m);
         let w = (ui.available_width() / 7.0).floor();
@@ -790,6 +894,107 @@ impl App {
         }
     }
 
+    // ---- gallery -------------------------------------------------------------------------------
+
+    fn gallery_view(&mut self, ui: &mut Ui, p: &Pal, dbid: &str, db: &Database, v: &View, rows: &[String]) {
+        let dark = ui.visuals().dark_mode;
+        let ctx = ui.ctx().clone();
+        let shown: Vec<Prop> = Self::visible_props(db, v).into_iter().filter(|x| Some(x.id.as_str()) != v.cover.as_deref()).cloned().collect();
+        let (card_w, cover_h) = if v.small { (200.0, 110.0) } else { (260.0, 150.0) };
+        let has_cover = v.cover.is_some();
+        // Cards are laid out in rows that fit the width (egui can't wrap a card before measuring it).
+        let gap = 12.0;
+        let avail = ui.available_width();
+        let per_row = (((avail + gap) / (card_w + gap)).floor() as usize).max(1);
+        let card_w = if per_row == 1 { avail.min(card_w) } else { card_w };
+        let mut items: Vec<Option<&String>> = rows.iter().map(Some).collect();
+        items.push(None); // the "+ New" card
+        for chunk in items.chunks(per_row) {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = vec2(gap, gap);
+            for item in chunk {
+                let Some(row) = item.map(|r| r.as_str()) else {
+                    let (r, resp) = ui.allocate_exact_size(vec2(card_w, 44.0), Sense::click());
+                    ui.painter().rect(r, 8.0, if resp.hovered() { p.hover } else { p.bg }, Stroke::new(1.0, p.border), StrokeKind::Inside);
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, "+  New", FontId::proportional(13.5), p.faint);
+                    if resp.clicked() {
+                        self.add_row(dbid, vec![]);
+                    }
+                    continue;
+                };
+                let page = self.ws.pages[row].clone();
+                let cover = match v.cover.as_deref() {
+                    Some("page") => page.cover.clone(),
+                    Some(pid) => files_of(page.props.get(pid)).into_iter().next(),
+                    None => None,
+                };
+                let resp = Frame::new()
+                    .fill(p.bg)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(8.0)
+                    .show(ui, |ui| {
+                        ui.set_width(card_w);
+                        ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
+                        if has_cover {
+                            let (r, _) = ui.allocate_exact_size(vec2(card_w, cover_h), Sense::hover());
+                            match cover.as_deref().map(|c| self.images.get(&ctx, c)) {
+                                Some(crate::images::Img::Ready(tex)) => {
+                                    let ts = tex.size_vec2();
+                                    let (ta, ra) = (ts.x / ts.y, r.width() / r.height());
+                                    let uv = if ta > ra {
+                                        let u = ra / ta;
+                                        Rect::from_min_max(pos2((1.0 - u) / 2.0, 0.0), pos2((1.0 + u) / 2.0, 1.0))
+                                    } else {
+                                        let w = ta / ra;
+                                        Rect::from_min_max(pos2(0.0, (1.0 - w) / 2.0), pos2(1.0, (1.0 + w) / 2.0))
+                                    };
+                                    ui.painter().image(tex.id(), r, uv, Color32::WHITE);
+                                }
+                                _ => {
+                                    ui.painter().rect_filled(r, egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, p.callout);
+                                }
+                            }
+                        }
+                        Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                            ui.set_width(card_w - 20.0);
+                            let title = if page.title.trim().is_empty() { "Untitled".to_string() } else { page.title.clone() };
+                            let t = format!("{} {title}", self.ws.icon_of(row));
+                            ui.add(egui::Label::new(RichText::new(t).font(bold(14.5)).color(p.text)).truncate());
+                            for pr in &shown {
+                                let Some(val) = page.props.get(&pr.id) else { continue };
+                                if val.is_empty() {
+                                    continue;
+                                }
+                                if pr.kind.has_options() {
+                                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                                    let mut x = r.left();
+                                    for o in val.options() {
+                                        x = pill(ui.painter(), pos2(x, r.center().y), &o, pr.color_of(&o), dark).right() + 4.0;
+                                    }
+                                } else {
+                                    let titles = |x: &str| self.ws.title_of(x);
+                                    let text = db::value_text(Some(val), &titles);
+                                    ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p.muted)).truncate());
+                                }
+                            }
+                        });
+                        });
+                    })
+                    .response
+                    .interact(Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_stroke(resp.rect, 8.0, Stroke::new(1.0, p.muted), StrokeKind::Inside);
+                }
+                if resp.clicked() {
+                    self.open_page(row);
+                }
+            }
+        });
+        ui.add_space(gap);
+        }
+    }
+
     // ---- properties on a row's own page ---------------------------------------------------------
 
     pub(super) fn row_props_ui(&mut self, ui: &mut Ui, p: &Pal, dbid: &str, row: &str) {
@@ -827,8 +1032,22 @@ impl App {
 
     pub(super) fn db_popups(&mut self, ctx: &egui::Context, p: &Pal) -> Option<Rect> {
         let mut pop = self.db_pop.take()?;
+        let prev = std::mem::replace(&mut self.vctx, self.pop_block.clone());
+        let r = self.db_popups_inner(ctx, p, &mut pop);
+        self.vctx = prev;
+        if r.is_none() {
+            return None;
+        }
+        let (keep, rect) = r.unwrap();
+        if keep && self.db_pop.is_none() {
+            self.db_pop = Some(pop);
+        }
+        Some(rect)
+    }
+
+    fn db_popups_inner(&mut self, ctx: &egui::Context, p: &Pal, pop: &mut DbPop) -> Option<(bool, Rect)> {
         let keep;
-        let rect = match &mut pop {
+        let rect = match pop {
             DbPop::Cell { row, prop, pos, query, first, month } => {
                 let (row, prop_id) = (row.clone(), prop.clone());
                 let Some(dbid) = self.ws.row_db(&row) else { return None };
@@ -850,10 +1069,7 @@ impl App {
                 r
             }
         };
-        if keep && self.db_pop.is_none() {
-            self.db_pop = Some(pop);
-        }
-        Some(rect)
+        Some((keep, rect))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1147,11 +1363,8 @@ impl App {
             return false;
         }
         if menu_row(ui, p, "👁", "Hide in this view", None, false, false, false).clicked() {
-            if let Some(d) = self.db_mut(dbid) {
-                let vi = d.view.min(d.views.len() - 1);
-                d.views[vi].hidden.push(pid.into());
-            }
-            self.mark();
+            let owner = self.view_owner(dbid);
+            self.edit_view(&owner, |v| v.hidden.push(pid.into()));
             return false;
         }
         if menu_row(ui, p, "✕", "Delete property", None, false, true, false).clicked() {
@@ -1225,9 +1438,12 @@ impl App {
     }
 
     fn view_popup(&mut self, ui: &mut Ui, p: &Pal, dbid: &str, section: &mut Option<String>) -> bool {
-        let Some(db) = self.db_of(dbid) else { return false };
-        let vi = db.view.min(db.views.len().saturating_sub(1));
-        let Some(mut v) = db.views.get(vi).cloned() else { return false };
+        let owner = self.view_owner(dbid);
+        let (views, vi) = self.views_of(&owner);
+        let vi = vi.min(views.len().saturating_sub(1));
+        let Some(mut v) = views.get(vi).cloned() else { return false };
+        // Properties come from the database the view shows.
+        let Some(db) = self.db_of(v.source.as_deref().filter(|s| self.ws.is_db(s)).unwrap_or(dbid)) else { return false };
         let before = format!("{v:?}");
         let mut close = false;
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -1245,6 +1461,26 @@ impl App {
                     }
                 }
             });
+            if v.kind == ViewKind::Gallery {
+                let cur = v.cover.as_deref().and_then(|c| db.prop(c)).map(|x| x.name.clone()).unwrap_or_else(|| if v.cover.as_deref() == Some("page") { "Page cover".into() } else { "None".into() });
+                if menu_row(ui, p, "🖼", &format!("Card image: {cur}"), None, section.as_deref() == Some("cover"), false, false).clicked() {
+                    *section = if section.as_deref() == Some("cover") { None } else { Some("cover".into()) };
+                }
+                if section.as_deref() == Some("cover") {
+                    if menu_row(ui, p, "", "None", None, false, false, v.cover.is_none()).clicked() {
+                        v.cover = None;
+                    }
+                    if menu_row(ui, p, "", "Page cover", None, false, false, v.cover.as_deref() == Some("page")).clicked() {
+                        v.cover = Some("page".into());
+                    }
+                    for pr in db.props.iter().filter(|x| x.kind == PropKind::Files) {
+                        if menu_row(ui, p, pr.kind.glyph(), &pr.name, None, false, false, v.cover.as_deref() == Some(pr.id.as_str())).clicked() {
+                            v.cover = Some(pr.id.clone());
+                        }
+                    }
+                }
+                ui.checkbox(&mut v.small, "Small cards");
+            }
             // Group-by / date property
             let (label, kinds): (&str, &[PropKind]) = match v.kind {
                 ViewKind::Board => ("Group by", &[PropKind::Select, PropKind::Status]),
@@ -1352,17 +1588,17 @@ impl App {
                 let mut nv = v.clone();
                 nv.id = model::uid();
                 nv.name = format!("{} (copy)", v.name);
-                if let Some(d) = self.db_mut(dbid) {
-                    d.views.push(nv);
-                    d.view = d.views.len() - 1;
+                if let Some((vs, cur)) = self.views_mut(&owner) {
+                    vs.push(nv);
+                    *cur = vs.len() - 1;
                 }
                 self.mark();
                 close = true;
             }
-            if db.views.len() > 1 && menu_row(ui, p, "✕", "Delete view", None, false, true, false).clicked() {
-                if let Some(d) = self.db_mut(dbid) {
-                    d.views.remove(vi);
-                    d.view = 0;
+            if views.len() > 1 && menu_row(ui, p, "✕", "Delete view", None, false, true, false).clicked() {
+                if let Some((vs, cur)) = self.views_mut(&owner) {
+                    vs.remove(vi);
+                    *cur = 0;
                 }
                 self.mark();
                 close = true;
@@ -1372,8 +1608,8 @@ impl App {
             return false;
         }
         if format!("{v:?}") != before {
-            if let Some(d) = self.db_mut(dbid) {
-                if let Some(slot) = d.views.get_mut(vi) {
+            if let Some((vs, _)) = self.views_mut(&owner) {
+                if let Some(slot) = vs.get_mut(vi) {
                     *slot = v;
                 }
             }

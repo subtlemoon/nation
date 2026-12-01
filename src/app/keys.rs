@@ -81,6 +81,9 @@ impl App {
             self.modal = Some(Modal::Search { q: String::new(), sel: 0, moving: None, link: Some((id, sl.at)), opened: true });
             return;
         }
+        if kind == Kind::Column {
+            return self.insert_columns(i, if name.starts_with('3') { 3 } else { 2 });
+        }
         if !kind.is_text() {
             return self.insert_special(i, kind, name == model::FULL_PAGE_DB);
         }
@@ -291,6 +294,9 @@ impl App {
                 return;
             }
             let prev = blocks[i - 1].clone();
+            if !prev.kind.is_text() && !matches!(prev.kind, Kind::Divider | Kind::Page) {
+                return;
+            }
             match prev.kind {
                 Kind::Divider => {
                     blocks.remove(i - 1);
@@ -317,6 +323,9 @@ impl App {
         if collapsed && a == len && i + 1 < n_blocks && take(ctx, Key::Delete, false, false) {
             let blocks = self.blocks();
             let next = blocks[i + 1].clone();
+            if !next.kind.is_text() && next.kind != Kind::Divider {
+                return self.focus_block(&id, a);
+            }
             match next.kind {
                 Kind::Divider => {
                     blocks.remove(i + 1);

@@ -49,7 +49,11 @@ pub fn import(path: &Path, assets: &Path) -> Result<Imported, String> {
         return Err("This doesn't look like a Notion export (no .md or .csv files inside).".into());
     }
     std::fs::create_dir_all(assets).map_err(|e| e.to_string())?;
-    Ok(Builder::new(files, assets).run())
+    // Optional: layout recovered from Notion, saved next to the export.
+    let layout = path.parent().map(|d| d.join("notion-layout.json")).and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str::<Layout>(&t).ok());
+    let mut b = Builder::new(files, assets);
+    b.layout = layout;
+    Ok(b.run())
 }
 
 fn read_zip(bytes: Vec<u8>, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>) -> Result<(), String> {
@@ -170,12 +174,13 @@ struct Builder<'a> {
     /// attachment path → stored asset file name
     copied: HashMap<String, String>,
     pages: HashMap<String, Page>,
+    layout: Option<Layout>,
     stats: Stats,
 }
 
 impl<'a> Builder<'a> {
     fn new(files: BTreeMap<String, Vec<u8>>, assets: &'a Path) -> Self {
-        Builder { files, assets, nodes: HashMap::new(), folder_owner: HashMap::new(), copied: HashMap::new(), pages: HashMap::new(), stats: Stats::default() }
+        Builder { files, assets, nodes: HashMap::new(), folder_owner: HashMap::new(), copied: HashMap::new(), pages: HashMap::new(), layout: None, stats: Stats::default() }
     }
 
     fn text(&self, path: &str) -> String {
@@ -298,6 +303,9 @@ impl<'a> Builder<'a> {
             if p.parent.is_none() && !roots.contains(&p.id) {
                 roots.push(p.id.clone());
             }
+        }
+        if let Some(l) = self.layout.take() {
+            self.apply_layout(&l);
         }
         let sources = self.nodes.values().filter_map(|n| n.md.clone().or(n.csv.clone()).map(|p| (n.id.clone(), p))).collect();
         Imported { pages: self.pages.into_values().collect(), roots, stats: self.stats, sources }
@@ -422,7 +430,7 @@ impl<'a> Builder<'a> {
             views.push(v);
         }
         let page = self.pages.get_mut(&db_id).unwrap();
-        page.db = Some(Database { props, views, view: 0 });
+        page.db = Some(Database { props, views, view: 0, linked: Default::default() });
         page.children = order;
         page.blocks.clear();
         headers.into_iter().collect()
@@ -447,6 +455,13 @@ impl<'a> Builder<'a> {
                     return Some(Value::Text(raw.to_string()));
                 }
                 Value::Pages(ids)
+            }
+            PropKind::Files => {
+                let names: Vec<String> = raw.split(", ").filter_map(|f| self.copy_asset(base, f.trim())).collect();
+                if names.is_empty() {
+                    return None;
+                }
+                Value::Text(names.join(", "))
             }
             _ => Value::Text(self.rewrite_inline(raw, base)),
         })
@@ -537,6 +552,7 @@ impl<'a> Builder<'a> {
         let mut blocks: Vec<Block> = vec![];
         let mut i = 0;
         let mut callout_depth: u8 = 0;
+        let mut last_csv_link = false;
         while i < lines.len() {
             let raw = lines[i];
             let line = raw.trim_end();
@@ -641,6 +657,12 @@ impl<'a> Builder<'a> {
                     if let Some(target) = self.resolve_page(&base, href) {
                         let target_is_db = self.pages.get(&target).is_some_and(|p| p.db.is_some());
                         let child = self.pages.get(&target).is_some_and(|p| p.parent.as_deref() == Some(my_id.as_str()));
+                        // Notion links a database twice in a row (its .csv and its .md): keep one.
+                        if target_is_db && blocks.last().is_some_and(|l: &Block| l.kind == Kind::Database && l.page.as_deref() == Some(target.as_str())) && (href.ends_with(".csv") || last_csv_link) {
+                            last_csv_link = false;
+                            continue;
+                        }
+                        last_csv_link = target_is_db && href.ends_with(".csv");
                         if target_is_db || child {
                             let mut b = Block::new(if target_is_db { Kind::Database } else { Kind::Page }, "");
                             b.page = Some(target);
@@ -877,6 +899,13 @@ fn infer_kind(name: &str, vals: &[&str]) -> PropKind {
     if non.iter().all(|v| v.contains('@') && !v.contains(' ') && v.contains('.')) {
         return PropKind::Email;
     }
+    let file_like = |v: &&str| {
+        let last = v.split(", ").last().unwrap_or(v);
+        last.contains('/') && !last.starts_with("http") && last.rsplit('.').next().is_some_and(|e| (2..=5).contains(&e.len()) && e.chars().all(|c| c.is_ascii_alphanumeric()))
+    };
+    if non.iter().all(file_like) {
+        return PropKind::Files;
+    }
     if non.iter().any(|v| v.contains(".md)")) {
         return PropKind::Relation;
     }
@@ -989,6 +1018,366 @@ mod tests {
             let db = p.db.as_ref().unwrap();
             println!("DB {:?}: {}", p.title, db.props.iter().map(|x| format!("{}={:?}", x.name, x.kind)).collect::<Vec<_>>().join(", "));
         }
+        for title in ["Purdue", "Finance", "Home"] {
+            let Some(pg) = imp.pages.iter().find(|p| p.title == title && p.parent.is_none()) else { continue };
+            println!("== {title} icon={:?} wide={}", pg.icon, pg.wide);
+            for b in &pg.blocks {
+                let extra = match b.kind {
+                    Kind::Column => format!(" ratio={:?}", b.ratio),
+                    Kind::Database | Kind::Page | Kind::Button => format!(" -> {}", b.page.as_deref().and_then(|x| by_id.get(x)).map(|p| p.title.clone()).unwrap_or_default()),
+                    _ => String::new(),
+                };
+                let views = if b.kind == Kind::Database {
+                    b.page.as_deref().and_then(|x| by_id.get(x)).and_then(|p| p.db.as_ref()).and_then(|d| d.linked.get(&b.id)).map(|l| l.views.iter().map(|v| format!("{}:{:?}", v.name, v.kind)).collect::<Vec<_>>().join(",")).unwrap_or_default()
+                } else { String::new() };
+                println!("  {:?} {:?}{extra} {views}", b.kind, plain_text(&b.text).chars().take(30).collect::<String>());
+            }
+        }
         assert!(imp.stats.pages > 0);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Layout file: what Notion's export leaves out (icons, columns, views, buttons, relations),
+// recovered separately and saved as `notion-layout.json` next to the export.
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct Layout {
+    icons: HashMap<String, String>,
+    full_width: Vec<String>,
+    columns: HashMap<String, Vec<ColGroup>>,
+    column_rules: Vec<ColRule>,
+    buttons: Vec<ButtonSet>,
+    default_block_views: HashMap<String, Vec<LView>>,
+    block_views: HashMap<String, Vec<BlockViews>>,
+    db_views: HashMap<String, Vec<LView>>,
+    relations: HashMap<String, Vec<RelSpec>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ColSpec {
+    ratio: f32,
+    start: String,
+}
+
+#[derive(serde::Deserialize)]
+struct ColGroup {
+    columns: Vec<ColSpec>,
+    #[serde(default)]
+    end: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ColRule {
+    when: String,
+    columns: Vec<ColSpec>,
+    #[serde(default)]
+    end: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ButtonSet {
+    after: String,
+    #[serde(default)]
+    skip: usize,
+    buttons: Vec<ButtonSpec>,
+}
+
+#[derive(serde::Deserialize)]
+struct ButtonSpec {
+    label: String,
+    #[serde(default)]
+    open: Option<String>,
+    #[serde(default)]
+    new_in: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct BlockViews {
+    source: String,
+    views: Vec<LView>,
+}
+
+#[derive(serde::Deserialize, Clone)]
+struct LView {
+    name: String,
+    kind: String,
+    #[serde(default)]
+    by: Option<String>,
+    #[serde(default)]
+    sort: Option<(String, String)>,
+    #[serde(default)]
+    filters: Vec<LFilter>,
+    #[serde(default)]
+    show: Option<Vec<String>>,
+    #[serde(default)]
+    cover: Option<String>,
+    #[serde(default)]
+    small: bool,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+#[derive(serde::Deserialize, Clone)]
+struct LFilter {
+    prop: String,
+    op: String,
+    #[serde(default)]
+    value: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RelSpec {
+    name: String,
+    target: String,
+    values: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    reverse: Option<RevSpec>,
+}
+
+#[derive(serde::Deserialize)]
+struct RevSpec {
+    db: String,
+    name: String,
+}
+
+/// The text of a block as it reads (Markdown markers removed).
+fn plain_text(s: &str) -> String {
+    model::parse_inline(s).iter().filter(|sp| !sp.style.marker).map(|sp| &s[sp.start..sp.end]).collect::<String>().trim().to_string()
+}
+
+impl<'a> Builder<'a> {
+    fn our(&self, nid: &str) -> Option<String> {
+        self.nodes.get(&nid.replace('-', "").to_lowercase()).map(|n| n.id.clone())
+    }
+
+    fn apply_layout(&mut self, l: &Layout) {
+        // Relations first: views below may filter on them.
+        for (db_nid, specs) in &l.relations {
+            let Some(dbid) = self.our(db_nid) else { continue };
+            for spec in specs {
+                let Some(target) = self.our(&spec.target) else { continue };
+                let pid = self.ensure_relation_prop(&dbid, &spec.name, &target);
+                let mut reverse_pairs: Vec<(String, String)> = vec![];
+                for (row_nid, targets) in &spec.values {
+                    let Some(row) = self.our(row_nid) else { continue };
+                    let ids: Vec<String> = targets.iter().filter_map(|t| self.our(t)).collect();
+                    for t in &ids {
+                        reverse_pairs.push((t.clone(), row.clone()));
+                    }
+                    if let Some(p) = self.pages.get_mut(&row) {
+                        p.props.insert(pid.clone(), Value::Pages(ids));
+                    }
+                }
+                if let Some(rev) = &spec.reverse {
+                    if let Some(rdb) = self.our(&rev.db) {
+                        let rpid = self.ensure_relation_prop(&rdb, &rev.name, &dbid);
+                        for (t, row) in reverse_pairs {
+                            if let Some(p) = self.pages.get_mut(&t) {
+                                match p.props.entry(rpid.clone()).or_insert_with(|| Value::Pages(vec![])) {
+                                    Value::Pages(v) => {
+                                        if !v.contains(&row) {
+                                            v.push(row);
+                                        }
+                                    }
+                                    other => *other = Value::Pages(vec![row]),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (nid, icon) in &l.icons {
+            if let Some(p) = self.our(nid).and_then(|id| self.pages.get_mut(&id)) {
+                p.icon = icon.clone();
+            }
+        }
+        for nid in &l.full_width {
+            if let Some(p) = self.our(nid).and_then(|id| self.pages.get_mut(&id)) {
+                p.wide = true;
+            }
+        }
+        for (nid, views) in &l.db_views {
+            let Some(dbid) = self.our(nid) else { continue };
+            let vs: Vec<View> = views.iter().map(|v| self.to_view(v, &dbid)).collect();
+            if let Some(db) = self.pages.get_mut(&dbid).and_then(|p| p.db.as_mut()) {
+                if !vs.is_empty() {
+                    db.views = vs;
+                    db.view = 0;
+                }
+            }
+        }
+        // Each database block's own views, in order of the blocks on the page.
+        let page_ids: Vec<String> = self.pages.keys().cloned().collect();
+        let nid_of: HashMap<String, String> = self.nodes.iter().map(|(k, v)| (v.id.clone(), k.clone())).collect();
+        for pid in &page_ids {
+            let specific = nid_of.get(pid).and_then(|n| l.block_views.get(n));
+            let db_blocks: Vec<(String, String)> = self.pages[pid].blocks.iter().filter(|b| b.kind == Kind::Database).filter_map(|b| b.page.clone().map(|d| (b.id.clone(), d))).collect();
+            let mut next = 0;
+            for (block, dbid) in db_blocks {
+                let src_nid = nid_of.get(&dbid).cloned().unwrap_or_default();
+                let mut chosen: Option<&Vec<LView>> = None;
+                if let Some(list) = specific {
+                    if let Some(k) = (next..list.len()).find(|k| list[*k].source.replace('-', "") == src_nid) {
+                        chosen = Some(&list[k].views);
+                        next = k + 1;
+                    }
+                }
+                let chosen = chosen.or_else(|| l.default_block_views.get(&src_nid));
+                if let Some(views) = chosen {
+                    let vs: Vec<View> = views.iter().map(|v| self.to_view(v, &dbid)).collect();
+                    if let Some(db) = self.pages.get_mut(&dbid).and_then(|p| p.db.as_mut()) {
+                        db.linked.insert(block, db::Linked { views: vs, view: 0 });
+                    }
+                }
+            }
+        }
+        // Buttons, then columns (whose anchors may be the buttons' neighbours).
+        for pid in &page_ids {
+            let mut blocks = std::mem::take(&mut self.pages.get_mut(pid).unwrap().blocks);
+            for set in &l.buttons {
+                if let Some(i) = blocks.iter().position(|b| plain_text(&b.text).eq_ignore_ascii_case(&set.after)) {
+                    let at = (i + 1 + set.skip).min(blocks.len());
+                    let indent = blocks[i].indent;
+                    for (k, spec) in set.buttons.iter().enumerate() {
+                        let target = spec.new_in.as_ref().or(spec.open.as_ref()).and_then(|n| self.our(n));
+                        let mut b = Block::new(Kind::Button, spec.label.clone());
+                        b.page = target;
+                        b.new_row = spec.new_in.is_some();
+                        b.indent = indent;
+                        blocks.insert(at + k, b);
+                    }
+                }
+            }
+            let groups: Vec<(Vec<(f32, String)>, Option<String>)> = match nid_of.get(pid).and_then(|n| l.columns.get(n)) {
+                Some(gs) => gs.iter().map(|g| (g.columns.iter().map(|c| (c.ratio, c.start.clone())).collect(), g.end.clone())).collect(),
+                None => l
+                    .column_rules
+                    .iter()
+                    .filter(|r| blocks.iter().any(|b| plain_text(&b.text).eq_ignore_ascii_case(&r.when)))
+                    .take(1)
+                    .map(|r| (r.columns.iter().map(|c| (c.ratio, c.start.clone())).collect(), r.end.clone()))
+                    .collect(),
+            };
+            for (cols, end) in groups {
+                self.insert_columns(&mut blocks, &cols, end.as_deref());
+            }
+            self.pages.get_mut(pid).unwrap().blocks = blocks;
+        }
+    }
+
+    fn ensure_relation_prop(&mut self, dbid: &str, name: &str, target: &str) -> String {
+        let db = self.pages.get_mut(dbid).and_then(|p| p.db.as_mut()).unwrap();
+        match db.props.iter_mut().find(|p| p.name.eq_ignore_ascii_case(name)) {
+            Some(p) => {
+                p.kind = PropKind::Relation;
+                p.target = Some(target.to_string());
+                p.options.clear();
+                p.id.clone()
+            }
+            None => {
+                let mut p = Prop::new(name, PropKind::Relation);
+                p.target = Some(target.to_string());
+                let id = p.id.clone();
+                db.props.push(p);
+                id
+            }
+        }
+    }
+
+    /// Find where an anchor is, at or after `from`.
+    fn anchor(&self, blocks: &[Block], anchor: &str, from: usize) -> Option<usize> {
+        if anchor == "$first" {
+            return (from < blocks.len()).then_some(from);
+        }
+        let nth = |kind: Kind, n: &str| -> Option<usize> {
+            let n: usize = n.parse().ok()?;
+            blocks.iter().enumerate().filter(|(_, b)| b.kind == kind).nth(n.checked_sub(1)?).map(|(i, _)| i).filter(|i| *i >= from)
+        };
+        if let Some(n) = anchor.strip_prefix("image:") {
+            return nth(Kind::Image, n);
+        }
+        if let Some(n) = anchor.strip_prefix("divider:") {
+            return nth(Kind::Divider, n);
+        }
+        if let Some(nid) = anchor.strip_prefix("page:") {
+            let id = self.our(nid)?;
+            return (from..blocks.len()).find(|i| blocks[*i].page.as_deref() == Some(id.as_str()) || blocks[*i].text.contains(&format!("nation:{id}")));
+        }
+        if let Some(nid) = anchor.strip_prefix("db:") {
+            let id = self.our(nid)?;
+            return (from..blocks.len()).find(|i| blocks[*i].kind == Kind::Database && blocks[*i].page.as_deref() == Some(id.as_str()));
+        }
+        (from..blocks.len()).find(|i| plain_text(&blocks[*i].text).eq_ignore_ascii_case(anchor))
+    }
+
+    /// Wrap the blocks between the anchors in side-by-side columns.
+    fn insert_columns(&self, blocks: &mut Vec<Block>, cols: &[(f32, String)], end: Option<&str>) {
+        let mut starts = vec![];
+        let mut from = 0;
+        for (_, a) in cols {
+            let Some(i) = self.anchor(blocks, a, from) else { return };
+            starts.push(i);
+            from = i + 1;
+        }
+        let stop = end.and_then(|e| self.anchor(blocks, e, from)).unwrap_or(blocks.len());
+        blocks.insert(stop, Block::new(Kind::ColumnEnd, ""));
+        for (k, i) in starts.iter().enumerate().rev() {
+            let mut c = Block::new(Kind::Column, "");
+            c.ratio = Some(cols[k].0);
+            blocks.insert(*i, c);
+        }
+    }
+
+    fn to_view(&self, lv: &LView, dbid: &str) -> View {
+        let src = lv.source.as_ref().and_then(|s| self.our(s));
+        let schema_db = src.clone().unwrap_or_else(|| dbid.to_string());
+        let db = self.pages.get(&schema_db).and_then(|p| p.db.as_ref());
+        let pid = |name: &str| -> Option<String> {
+            if name.eq_ignore_ascii_case("name") || name.eq_ignore_ascii_case("title") {
+                return Some("title".into());
+            }
+            db.and_then(|d| d.props.iter().find(|p| p.name.trim().eq_ignore_ascii_case(name.trim())).map(|p| p.id.clone()))
+        };
+        let kind = match lv.kind.as_str() {
+            "board" => ViewKind::Board,
+            "list" => ViewKind::List,
+            "calendar" => ViewKind::Calendar,
+            "gallery" => ViewKind::Gallery,
+            _ => ViewKind::Table,
+        };
+        let mut v = View::new(kind);
+        v.name = lv.name.clone();
+        v.by = lv.by.as_deref().and_then(pid);
+        v.sort = lv.sort.as_ref().and_then(|(n, d)| pid(n).map(|id| (id, d == "desc")));
+        v.filters = lv
+            .filters
+            .iter()
+            .filter_map(|f| {
+                let op = match f.op.as_str() {
+                    "is" => db::FilterOp::Is,
+                    "is_not" => db::FilterOp::IsNot,
+                    "contains" => db::FilterOp::Contains,
+                    "not_contains" => db::FilterOp::NotContains,
+                    "any_of" => db::FilterOp::AnyOf,
+                    "is_empty" => db::FilterOp::IsEmpty,
+                    "is_not_empty" => db::FilterOp::IsNotEmpty,
+                    "today" => db::FilterOp::Today,
+                    "this_week" => db::FilterOp::ThisWeek,
+                    "this_month" => db::FilterOp::ThisMonth,
+                    _ => return None,
+                };
+                Some(db::Filter { prop: pid(&f.prop)?, op, value: f.value.clone() })
+            })
+            .collect();
+        if let (Some(show), Some(d)) = (&lv.show, db) {
+            v.hidden = d.props.iter().filter(|p| !show.iter().any(|s| s.trim().eq_ignore_ascii_case(p.name.trim()))).map(|p| p.id.clone()).collect();
+        }
+        v.cover = lv.cover.as_deref().and_then(|c| if c == "page" { Some("page".into()) } else { pid(c) });
+        v.small = lv.small;
+        v.source = src;
+        v
     }
 }

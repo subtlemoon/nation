@@ -26,10 +26,12 @@ pub enum PropKind {
     Formula,
     Created,
     Edited,
+    /// Files and images (asset names, comma-separated, in a Text value).
+    Files,
 }
 
 impl PropKind {
-    pub const ALL: [PropKind; 15] = [
+    pub const ALL: [PropKind; 16] = [
         PropKind::Text,
         PropKind::Number,
         PropKind::Select,
@@ -45,6 +47,7 @@ impl PropKind {
         PropKind::Formula,
         PropKind::Created,
         PropKind::Edited,
+        PropKind::Files,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -63,6 +66,7 @@ impl PropKind {
             PropKind::Formula => "Formula (fixed)",
             PropKind::Created => "Created time",
             PropKind::Edited => "Last edited time",
+            PropKind::Files => "Files & media",
         }
     }
     pub fn glyph(self) -> &'static str {
@@ -81,6 +85,7 @@ impl PropKind {
             PropKind::Relation => "↗",
             PropKind::Formula => "ƒ",
             PropKind::Created | PropKind::Edited => "🕓",
+            PropKind::Files => "📎",
         }
     }
     pub fn has_options(self) -> bool {
@@ -145,16 +150,18 @@ pub enum ViewKind {
     Board,
     List,
     Calendar,
+    Gallery,
 }
 
 impl ViewKind {
-    pub const ALL: [ViewKind; 4] = [ViewKind::Table, ViewKind::Board, ViewKind::List, ViewKind::Calendar];
+    pub const ALL: [ViewKind; 5] = [ViewKind::Table, ViewKind::Board, ViewKind::Gallery, ViewKind::List, ViewKind::Calendar];
     pub fn name(self) -> &'static str {
         match self {
             ViewKind::Table => "Table",
             ViewKind::Board => "Board",
             ViewKind::List => "List",
             ViewKind::Calendar => "Calendar",
+            ViewKind::Gallery => "Gallery",
         }
     }
     pub fn glyph(self) -> &'static str {
@@ -163,6 +170,7 @@ impl ViewKind {
             ViewKind::Board => "▥",
             ViewKind::List => "☰",
             ViewKind::Calendar => "📅",
+            ViewKind::Gallery => "▦",
         }
     }
 }
@@ -177,10 +185,27 @@ pub enum FilterOp {
     NotContains,
     IsEmpty,
     IsNotEmpty,
+    /// One of a comma-separated list.
+    AnyOf,
+    /// Dates relative to today.
+    Today,
+    ThisWeek,
+    ThisMonth,
 }
 
 impl FilterOp {
-    pub const ALL: [FilterOp; 6] = [FilterOp::Is, FilterOp::IsNot, FilterOp::Contains, FilterOp::NotContains, FilterOp::IsEmpty, FilterOp::IsNotEmpty];
+    pub const ALL: [FilterOp; 10] = [
+        FilterOp::Is,
+        FilterOp::IsNot,
+        FilterOp::Contains,
+        FilterOp::NotContains,
+        FilterOp::AnyOf,
+        FilterOp::IsEmpty,
+        FilterOp::IsNotEmpty,
+        FilterOp::Today,
+        FilterOp::ThisWeek,
+        FilterOp::ThisMonth,
+    ];
     pub fn name(self) -> &'static str {
         match self {
             FilterOp::Is => "is",
@@ -189,10 +214,14 @@ impl FilterOp {
             FilterOp::NotContains => "does not contain",
             FilterOp::IsEmpty => "is empty",
             FilterOp::IsNotEmpty => "is not empty",
+            FilterOp::AnyOf => "is any of",
+            FilterOp::Today => "is today",
+            FilterOp::ThisWeek => "is this week",
+            FilterOp::ThisMonth => "is this month",
         }
     }
     pub fn needs_value(self) -> bool {
-        !matches!(self, FilterOp::IsEmpty | FilterOp::IsNotEmpty)
+        !matches!(self, FilterOp::IsEmpty | FilterOp::IsNotEmpty | FilterOp::Today | FilterOp::ThisWeek | FilterOp::ThisMonth)
     }
 }
 
@@ -226,12 +255,30 @@ pub struct View {
     /// Calendar: the month shown, as "YYYY-MM".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub month: Option<String>,
+    /// Show the rows of this other database instead (a block can mix views of several).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Gallery: the Files property whose first image is the card cover ("page" = page cover).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
+    /// Gallery: small cards.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub small: bool,
 }
 
 impl View {
     pub fn new(kind: ViewKind) -> Self {
         View { id: uid(), name: kind.name().into(), kind, ..Default::default() }
     }
+}
+
+/// The views of one database block placed on a page (Notion's "linked views").
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Linked {
+    #[serde(default)]
+    pub views: Vec<View>,
+    #[serde(default)]
+    pub view: usize,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -242,11 +289,14 @@ pub struct Database {
     pub views: Vec<View>,
     #[serde(default)]
     pub view: usize,
+    /// Views belonging to individual database blocks, keyed by block id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub linked: std::collections::BTreeMap<String, Linked>,
 }
 
 impl Database {
     pub fn new() -> Self {
-        Database { props: vec![Prop::new("Tags", PropKind::MultiSelect)], views: vec![View::new(ViewKind::Table)], view: 0 }
+        Database { props: vec![Prop::new("Tags", PropKind::MultiSelect)], views: vec![View::new(ViewKind::Table)], view: 0, linked: Default::default() }
     }
     pub fn prop(&self, id: &str) -> Option<&Prop> {
         self.props.iter().find(|p| p.id == id)

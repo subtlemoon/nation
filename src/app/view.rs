@@ -4,6 +4,19 @@ use super::keys::take;
 use super::*;
 use egui::{RichText, ScrollArea, ViewportCommand};
 
+/// Per-frame state shared by the blocks of a page while drawing them.
+pub(super) struct RowCx {
+    nums: Vec<usize>,
+    only: bool,
+    focused_id: Option<Id>,
+    pointer: Option<Pos2>,
+    acts: Vec<Act>,
+    rects: Vec<(String, Rect)>,
+    new_focus: Option<FocusInfo>,
+    changed: bool,
+    toolbar: Option<(String, Pos2, (usize, usize))>,
+}
+
 // ---------------------------------------------------------------------------------------------
 // Text styling
 
@@ -67,6 +80,9 @@ fn fmt(b: &Base, st: &model::Style) -> TextFormat {
         f.strikethrough = Stroke::new(1.0, f.color);
     }
     if st.link {
+        if !b.mono && !st.code {
+            f.font_id = FontId::new(size, FontFamily::Name("bold".into()));
+        }
         f.underline = Stroke::new(1.0, b.faint);
     }
     f
@@ -617,7 +633,7 @@ impl App {
                     self.header(ui, p, &cur);
                     ui.add_space(10.0);
                     if is_db {
-                        self.db_view(ui, p, &cur, false);
+                        self.db_view(ui, p, &cur, false, None);
                     } else {
                         self.blocks_ui(ui, p, &cur);
                     }
@@ -703,100 +719,81 @@ impl App {
         }
         let nums = model::numbering(&blocks);
         let only = blocks.len() == 1 && blocks[0].kind == Kind::P && blocks[0].text.is_empty();
-        let mut acts: Vec<Act> = vec![];
-        let mut rects: Vec<(String, Rect)> = vec![];
         let pointer = ctx.pointer_hover_pos();
         let focused_id = ctx.memory(|m| m.focused());
-        let mut new_focus: Option<FocusInfo> = None;
-        let mut changed = false;
-        let mut toolbar: Option<(String, Pos2, (usize, usize))> = None;
         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
         let hidden = model::hidden_blocks(&blocks);
 
-        for (i, b) in blocks.iter_mut().enumerate() {
+        let mut cx = RowCx { nums, only, focused_id, pointer, acts: vec![], rects: vec![], new_focus: None, changed: false, toolbar: None };
+        let mut i = 0;
+        while i < blocks.len() {
             if hidden[i] {
+                i += 1;
                 continue;
             }
-            let gap = match b.kind {
-                Kind::H1 => 18.0,
-                Kind::H2 => 12.0,
-                Kind::H3 => 6.0,
-                Kind::Callout | Kind::Code => 4.0,
-                _ => 0.0,
-            };
-            ui.add_space(gap);
-            let base = base_for(b.kind, b.checked, p);
-            let hovered = pointer.is_some_and(|pp| self.rects.iter().any(|(id, r)| *id == b.id && r.contains(pp)))
-                || self.drag.as_ref().is_some_and(|d| d.0 == b.id);
-            let row = ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.add_space(b.indent as f32 * 26.0);
-                // Drag handle (click for the block menu).
-                let lh = base.line + 6.0 + if b.kind == Kind::Code { 14.0 } else { 0.0 };
-                let (hr, hresp) = ui.allocate_exact_size(vec2(24.0, lh), Sense::click_and_drag());
-                if hovered || hresp.hovered() {
-                    let dot = Rect::from_center_size(pos2(hr.center().x, hr.top() + 3.0 + base.line / 2.0), vec2(20.0, 24.0));
-                    if hresp.hovered() {
-                        ui.painter().rect_filled(dot, 4.0, p.hover);
-                    }
-                    ui.painter().text(dot.center(), Align2::CENTER_CENTER, "⠿", FontId::proportional(16.0), p.faint);
-                }
-                if hresp.drag_started() {
-                    self.drag = Some((b.id.clone(), None));
-                }
-                if hresp.clicked() {
-                    acts.push(Act::BlockMenu(b.id.clone(), hr.left_bottom()));
-                }
-                if hresp.hovered() || hresp.dragged() {
-                    ctx.set_cursor_icon(if hresp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
-                }
-
-                match b.kind {
-                    Kind::Table => self.table_block(ui, p, b, &mut changed),
-                    Kind::Image => self.image_block(ui, p, b, &mut changed),
-                    Kind::Database => {
-                        let dbid = b.page.clone().unwrap_or_default();
-                        ui.vertical(|ui| {
-                            ui.set_width(ui.available_width());
-                            self.db_view(ui, p, &dbid, true);
-                        });
-                    }
-                    Kind::Divider => {
-                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-                        ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, p.border));
-                    }
-                    Kind::Page => {
-                        let pid = b.page.clone().unwrap_or_default();
-                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
-                        if resp.hovered() {
-                            ui.painter().rect_filled(r, 4.0, p.hover);
-                        }
-                        let exists = self.ws.pages.contains_key(&pid);
-                        let trashed = exists && self.ws.is_trashed(&pid);
-                        ui.painter().text(pos2(r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, self.ws.icon_of(&pid), FontId::proportional(16.0), p.text);
-                        let label = if trashed { format!("{} (in Trash)", self.ws.title_of(&pid)) } else { self.ws.title_of(&pid) };
-                        let g = ui.painter().text(pos2(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, label, bold(15.0), if exists { p.text } else { p.faint });
-                        ui.painter().hline(g.x_range(), g.bottom(), Stroke::new(1.0, p.border));
-                        if resp.clicked() && exists {
-                            acts.push(Act::OpenPage(pid));
-                        }
-                    }
-                    _ => {
-                        let r = self.text_block(ui, p, &base, b, nums[i], only, focused_id, &mut acts);
-                        if let Some((info, did_change, tb)) = r {
-                            if let Some(f) = info {
-                                new_focus = Some(f);
+            match blocks[i].kind {
+                // A group of columns: each Column marker starts a column; ColumnEnd closes the group.
+                Kind::Column => {
+                    let group_end = (i..blocks.len()).find(|k| blocks[*k].kind == Kind::ColumnEnd).unwrap_or(blocks.len());
+                    let mut cols: Vec<(f32, usize, usize)> = vec![];
+                    for k in i..group_end {
+                        if blocks[k].kind == Kind::Column {
+                            if let Some(c) = cols.last_mut() {
+                                c.2 = k;
                             }
-                            changed |= did_change;
-                            if tb.is_some() {
-                                toolbar = tb;
-                            }
+                            cols.push((blocks[k].ratio.unwrap_or(50.0).max(1.0), k + 1, group_end));
                         }
                     }
+                    let total: f32 = cols.iter().map(|c| c.0).sum();
+                    let gap = 28.0;
+                    let avail = ui.available_width() - gap * cols.len().saturating_sub(1) as f32;
+                    // Each column gets a fixed-width area so wide content can't push the others.
+                    let top = ui.cursor().min;
+                    let mut x = top.x;
+                    let mut bottom = top.y;
+                    {
+                        for (ratio, a, z) in &cols {
+                            let cw = (avail * ratio / total).max(140.0);
+                            let area = Rect::from_min_size(pos2(x, top.y), vec2(cw, 1.0e6));
+                            x += cw + gap;
+                            let r = ui.scope_builder(egui::UiBuilder::new().max_rect(area).layout(Layout::top_down(Align::Min)), |ui| {
+                                ui.set_width(cw);
+                                ui.set_max_width(cw);
+                                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                                let mut k = *a;
+                                while k < *z {
+                                    if hidden[k] {
+                                        k += 1;
+                                    } else if blocks[k].kind == Kind::Button {
+                                        let run = (k..*z).take_while(|j| blocks[*j].kind == Kind::Button).count();
+                                        self.button_row(ui, p, &blocks[k..k + run], &mut cx);
+                                        k += run;
+                                    } else {
+                                        self.block_row(ui, p, &mut blocks[k], k, &mut cx);
+                                        k += 1;
+                                    }
+                                }
+                            });
+                            bottom = bottom.max(r.response.rect.bottom());
+                        }
+                    }
+                    // Continue below the tallest column.
+                    ui.allocate_rect(Rect::from_min_max(top, pos2(top.x + avail, bottom.max(top.y + 1.0))), Sense::hover());
+                    i = group_end + 1;
                 }
-            });
-            rects.push((b.id.clone(), row.response.rect));
+                Kind::ColumnEnd => i += 1,
+                Kind::Button => {
+                    let run = (i..blocks.len()).take_while(|j| blocks[*j].kind == Kind::Button).count();
+                    self.button_row(ui, p, &blocks[i..i + run], &mut cx);
+                    i += run;
+                }
+                _ => {
+                    self.block_row(ui, p, &mut blocks[i], i, &mut cx);
+                    i += 1;
+                }
+            }
         }
+        let RowCx { acts, rects, new_focus, mut changed, toolbar, .. } = cx;
 
         // Dragging a block: show where it would land, and move it on release.
         if let Some((did, _)) = self.drag.clone() {
@@ -857,6 +854,92 @@ impl App {
         for a in acts {
             self.apply(a);
         }
+    }
+
+    /// One block: drag handle plus its content. Column markers draw nothing.
+    fn block_row(&mut self, ui: &mut Ui, p: &Pal, b: &mut Block, i: usize, cx: &mut RowCx) {
+        if matches!(b.kind, Kind::Column | Kind::ColumnEnd) {
+            return;
+        }
+        let gap = match b.kind {
+            Kind::H1 => 18.0,
+            Kind::H2 => 12.0,
+            Kind::H3 => 6.0,
+            Kind::Callout | Kind::Code => 4.0,
+            _ => 0.0,
+        };
+        ui.add_space(gap);
+        let base = base_for(b.kind, b.checked, p);
+        let hovered = cx.pointer.is_some_and(|pp| self.rects.iter().any(|(id, r)| *id == b.id && r.contains(pp)))
+            || self.drag.as_ref().is_some_and(|d| d.0 == b.id);
+        let row = ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(b.indent as f32 * 26.0);
+            // Drag handle (click for the block menu).
+            let lh = base.line + 6.0 + if b.kind == Kind::Code { 14.0 } else { 0.0 };
+            let (hr, hresp) = ui.allocate_exact_size(vec2(24.0, lh), Sense::click_and_drag());
+            if hovered || hresp.hovered() {
+                let dot = Rect::from_center_size(pos2(hr.center().x, hr.top() + 3.0 + base.line / 2.0), vec2(20.0, 24.0));
+                if hresp.hovered() {
+                    ui.painter().rect_filled(dot, 4.0, p.hover);
+                }
+                ui.painter().text(dot.center(), Align2::CENTER_CENTER, "⠿", FontId::proportional(16.0), p.faint);
+            }
+            if hresp.drag_started() {
+                self.drag = Some((b.id.clone(), None));
+            }
+            if hresp.clicked() {
+                cx.acts.push(Act::BlockMenu(b.id.clone(), hr.left_bottom()));
+            }
+            if hresp.hovered() || hresp.dragged() {
+                ui.ctx().set_cursor_icon(if hresp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+            }
+
+            match b.kind {
+                Kind::Table => self.table_block(ui, p, b, &mut cx.changed),
+                Kind::Image => self.image_block(ui, p, b, &mut cx.changed),
+                Kind::Database => {
+                    let dbid = b.page.clone().unwrap_or_default();
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        self.db_view(ui, p, &dbid, true, Some(b.id.as_str()));
+                    });
+                }
+                Kind::Divider => {
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+                    ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, p.border));
+                }
+                Kind::Page => {
+                    let pid = b.page.clone().unwrap_or_default();
+                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(r, 4.0, p.hover);
+                    }
+                    let exists = self.ws.pages.contains_key(&pid);
+                    let trashed = exists && self.ws.is_trashed(&pid);
+                    ui.painter().text(pos2(r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, self.ws.icon_of(&pid), FontId::proportional(16.0), p.text);
+                    let label = if trashed { format!("{} (in Trash)", self.ws.title_of(&pid)) } else { self.ws.title_of(&pid) };
+                    let g = ui.painter().text(pos2(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, label, bold(15.0), if exists { p.text } else { p.faint });
+                    ui.painter().hline(g.x_range(), g.bottom(), Stroke::new(1.0, p.border));
+                    if resp.clicked() && exists {
+                        cx.acts.push(Act::OpenPage(pid));
+                    }
+                }
+                _ => {
+                    let r = self.text_block(ui, p, &base, b, cx.nums[i], cx.only, cx.focused_id, &mut cx.acts);
+                    if let Some((info, did_change, tb)) = r {
+                        if let Some(f) = info {
+                            cx.new_focus = Some(f);
+                        }
+                        cx.changed |= did_change;
+                        if tb.is_some() {
+                            cx.toolbar = tb;
+                        }
+                    }
+                }
+            }
+        });
+        cx.rects.push((b.id.clone(), row.response.rect));
     }
 
     /// One editable text block. Returns focus info (if focused), whether it changed, and where to

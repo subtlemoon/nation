@@ -2,6 +2,7 @@
 
 mod blocks;
 mod dbview;
+mod icons;
 mod keys;
 mod view;
 

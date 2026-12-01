@@ -34,7 +34,8 @@ fn setup_fonts(ctx: &egui::Context) {
         Some(name.to_string())
     };
     let ui = load("ui", "segoeui.ttf", 1.0);
-    let bold = load("ui-bold", "segoeuib.ttf", 1.0);
+    // Semibold (600) for emphasis; Segoe UI Bold only if Semibold is missing.
+    let bold = load("ui-bold", "seguisb.ttf", 1.0).or_else(|| load("ui-bold", "segoeuib.ttf", 1.0));
     let mono = load("mono", "consola.ttf", 1.0);
     let symbols: Vec<String> = [load("emoji", "seguiemj.ttf", 0.92), load("symbols", "seguisym.ttf", 1.0)].into_iter().flatten().collect();
 

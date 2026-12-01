@@ -164,15 +164,6 @@ impl ViewKind {
             ViewKind::Gallery => "Gallery",
         }
     }
-    pub fn glyph(self) -> &'static str {
-        match self {
-            ViewKind::Table => "▦",
-            ViewKind::Board => "▥",
-            ViewKind::List => "☰",
-            ViewKind::Calendar => "📅",
-            ViewKind::Gallery => "▦",
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]

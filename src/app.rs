@@ -1,5 +1,7 @@
 //! The Nation UI: sidebar, page header, block editor, menus and dialogs, all drawn with egui.
 
+mod blocks;
+mod dbview;
 mod keys;
 mod view;
 
@@ -181,7 +183,9 @@ enum EmojiTarget {
 }
 
 enum Modal {
-    Search { q: String, sel: usize, moving: Option<String>, opened: bool },
+    /// `moving`: pick where to move a page. `link`: insert a link to the chosen page into this
+    /// block at this character position.
+    Search { q: String, sel: usize, moving: Option<String>, link: Option<(String, usize)>, opened: bool },
     Trash { confirm: Option<String> },
 }
 
@@ -212,6 +216,9 @@ pub struct App {
     rects: Vec<(String, Rect)>,
     focus: Option<FocusInfo>,
     toolbar: Option<(String, Pos2, (usize, usize))>,
+    db_pop: Option<dbview::DbPop>,
+    db_drag: Option<String>,
+    images: crate::images::Images,
     toolbar_rect: Option<Rect>,
     toast: Option<(String, Instant)>,
     title_sent: String,
@@ -239,6 +246,9 @@ impl App {
             rects: vec![],
             focus: None,
             toolbar: None,
+            db_pop: None,
+            db_drag: None,
+            images: Default::default(),
             toolbar_rect: None,
             toast: None,
             title_sent: String::new(),
@@ -291,6 +301,7 @@ impl App {
     }
 
     fn close_popups(&mut self) {
+        self.db_pop = None;
         self.menu = None;
         self.emoji = None;
         self.slash = None;
@@ -429,6 +440,19 @@ impl App {
         self.toast("Moved");
     }
 
+    /// Insert `[Title](nation:ID)` into a block at a character position and put the cursor after it.
+    fn insert_page_link(&mut self, block: &str, at: usize, page: &str) {
+        let title = self.ws.title_of(page).replace(['[', ']'], "");
+        let link = format!("[{title}](nation:{page})");
+        let Some(i) = self.bidx(block) else { return };
+        let b = &mut self.blocks()[i];
+        let byte = char_to_byte(&b.text, at);
+        b.text.insert_str(byte, &link);
+        let end = at + char_len(&link);
+        self.focus_block(block, end);
+        self.touch();
+    }
+
     fn page_menu(&mut self, id: &str, pos: Pos2) {
         let items = vec![
             MItem::new("↗", "Open", Act::OpenPage(id.into())),
@@ -452,7 +476,7 @@ impl App {
     fn turn_into(&mut self, id: &str, kind: Kind) {
         let Some(i) = self.bidx(id) else { return };
         if !kind.is_text() {
-            return self.insert_special(i, kind);
+            return self.insert_special(i, kind, false);
         }
         let b = &mut self.blocks()[i];
         b.kind = kind;
@@ -467,16 +491,37 @@ impl App {
         self.touch();
     }
 
-    fn insert_special(&mut self, i: usize, kind: Kind) {
+    /// Insert a non-text block after block `i` (or replace it if it's an empty text block).
+    /// `full_db`: for `Kind::Page`, make the new sub-page a database.
+    fn insert_special(&mut self, i: usize, kind: Kind, full_db: bool) {
         let cur = self.cur().unwrap();
         let b = &self.blocks()[i];
         let empty = b.kind.is_text() && b.text.trim().is_empty();
         let indent = b.indent;
         let mut nb = Block::new(kind, "");
         nb.indent = indent;
-        if kind == Kind::Page {
-            let pid = self.ws.new_page(Some(&cur), "");
-            nb.page = Some(pid);
+        match kind {
+            Kind::Page if full_db => {
+                let dbid = self.ws.new_database(Some(&cur), "");
+                for _ in 0..3 {
+                    self.ws.new_row(&dbid, "");
+                }
+                nb.page = Some(dbid);
+            }
+            Kind::Page => nb.page = Some(self.ws.new_page(Some(&cur), "")),
+            Kind::Database => {
+                let dbid = self.ws.new_database(Some(&cur), "");
+                for _ in 0..3 {
+                    self.ws.new_row(&dbid, "");
+                }
+                nb.page = Some(dbid);
+            }
+            Kind::Table => nb.rows = vec![vec![String::new(); 3]; 3],
+            Kind::Image => match self.pick_image() {
+                Some(name) => nb.src = Some(name),
+                None => return,
+            },
+            _ => {}
         }
         let blocks = self.blocks();
         let at = if empty {
@@ -512,7 +557,7 @@ impl App {
         let mut items = vec![];
         if b.kind.is_text() {
             items.push(MItem::header("Turn into"));
-            for t in TYPES.iter().filter(|t| t.kind.is_text()) {
+            for t in TYPES.iter().filter(|t| t.kind.is_text() && t.name != model::LINK_TO_PAGE) {
                 items.push(MItem::new(t.glyph, t.name, Act::TurnInto(id.into(), t.kind)).on(t.kind == b.kind));
             }
             items.push(MItem::header(""));
@@ -604,7 +649,7 @@ impl App {
                 self.pending = Some(Pending { target: TITLE.into(), a: n, b: n });
             }
             Act::DupPage(id) => self.duplicate_page(&id),
-            Act::MovePick(id) => self.modal = Some(Modal::Search { q: String::new(), sel: 0, moving: Some(id), opened: true }),
+            Act::MovePick(id) => self.modal = Some(Modal::Search { q: String::new(), sel: 0, moving: Some(id), link: None, opened: true }),
             Act::Reorder(id, dir) => {
                 let sib = self.ws.siblings_mut(&id);
                 if let Some(i) = sib.iter().position(|x| *x == id) {

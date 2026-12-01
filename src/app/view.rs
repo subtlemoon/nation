@@ -183,7 +183,7 @@ fn row_button(ui: &mut Ui, p: &Pal, left: &str, right: &str) -> egui::Response {
     resp
 }
 
-fn menu_row(ui: &mut Ui, p: &Pal, glyph: &str, label: &str, sub: Option<&str>, sel: bool, danger: bool, check: bool) -> egui::Response {
+pub(super) fn menu_row(ui: &mut Ui, p: &Pal, glyph: &str, label: &str, sub: Option<&str>, sel: bool, danger: bool, check: bool) -> egui::Response {
     let h = if sub.is_some() { 42.0 } else { 30.0 };
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     let painter = ui.painter();
@@ -212,7 +212,7 @@ fn menu_row(ui: &mut Ui, p: &Pal, glyph: &str, label: &str, sub: Option<&str>, s
     resp
 }
 
-fn popup_area<R>(ctx: &egui::Context, id: &str, pos: Pos2, p: &Pal, width: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, Rect) {
+pub(super) fn popup_area<R>(ctx: &egui::Context, id: &str, pos: Pos2, p: &Pal, width: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, Rect) {
     let r = egui::Area::new(Id::unique(id)).order(Order::Foreground).fixed_pos(pos).constrain(true).show(ctx, |ui| {
         Frame::popup(ui.style())
             .fill(p.bg)
@@ -256,6 +256,11 @@ impl eframe::App for App {
         }
 
         self.handle_keys(&ctx);
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if !dropped.is_empty() {
+            self.drop_files(dropped);
+        }
+        self.images.forget_unused(&ctx);
         let p = pal(ui.visuals().dark_mode);
 
         if !self.ws.settings.noside {
@@ -333,8 +338,11 @@ impl App {
                 if p.trashed.is_some() || out.iter().any(|(x, _, _)| x == id) {
                     continue;
                 }
-                let kids: Vec<String> =
-                    p.children.iter().filter(|c| ws.pages.get(*c).is_some_and(|k| k.trashed.is_none())).cloned().collect();
+                let kids: Vec<String> = if p.db.is_some() {
+                    vec![] // database rows are reached through the database, not the sidebar
+                } else {
+                    p.children.iter().filter(|c| ws.pages.get(*c).is_some_and(|k| k.trashed.is_none())).cloned().collect()
+                };
                 out.push((id.clone(), depth, !kids.is_empty()));
                 if p.open {
                     walk(ws, &kids, depth + 1, out);
@@ -577,8 +585,10 @@ impl App {
             ui.centered_and_justified(|ui| ui.label(RichText::new("No page open — press Ctrl+N to create one").color(p.faint)));
             return;
         };
-        let wide = self.ws.pages[&cur].wide;
+        let is_db = self.ws.is_db(&cur);
+        let wide = self.ws.pages[&cur].wide || is_db;
         ScrollArea::vertical().id_salt(&cur).auto_shrink([false, false]).show(ui, |ui| {
+            self.cover_ui(ui, p, &cur);
             let w = ui.available_width();
             let col = if wide { (w - 160.0).max(300.0) } else { 720.0_f32.min(w - 64.0).max(260.0) };
             let pad = ((w - col) / 2.0).max(8.0);
@@ -586,16 +596,20 @@ impl App {
                 ui.add_space(pad);
                 ui.vertical(|ui| {
                     ui.set_width(col);
-                    ui.add_space(40.0);
+                    ui.add_space(if self.ws.pages[&cur].cover.is_some() { 12.0 } else { 40.0 });
                     self.header(ui, p, &cur);
                     ui.add_space(10.0);
-                    self.blocks_ui(ui, p, &cur);
+                    if is_db {
+                        self.db_view(ui, p, &cur, false);
+                    } else {
+                        self.blocks_ui(ui, p, &cur);
+                    }
                 });
             });
         });
     }
 
-    fn apply_pending(&mut self, ctx: &egui::Context, target: &str, id: Id, text: &str) -> bool {
+    pub(super) fn apply_pending(&mut self, ctx: &egui::Context, target: &str, id: Id, text: &str) -> bool {
         let Some(pd) = &self.pending else { return false };
         if pd.target != target {
             return false;
@@ -612,13 +626,30 @@ impl App {
     fn header(&mut self, ui: &mut Ui, p: &Pal, cur: &str) {
         let icon = self.ws.pages[cur].icon.clone();
         ui.spacing_mut().item_spacing.y = 4.0;
-        let r = if icon.is_empty() {
-            ui.add(egui::Label::new(RichText::new("☺ Add icon").size(14.0).color(p.faint)).sense(Sense::click()))
-        } else {
-            ui.add(egui::Label::new(RichText::new(&icon).size(56.0)).sense(Sense::click())).on_hover_text("Change icon")
-        };
+        let has_cover = self.ws.pages[cur].cover.is_some();
+        let mut add_cover = false;
+        let r = ui
+            .horizontal(|ui| {
+                let r = if icon.is_empty() {
+                    ui.add(egui::Label::new(RichText::new("☺ Add icon").size(14.0).color(p.faint)).sense(Sense::click()))
+                } else {
+                    ui.add(egui::Label::new(RichText::new(&icon).size(56.0)).sense(Sense::click())).on_hover_text("Change icon")
+                };
+                if !has_cover {
+                    ui.add_space(12.0);
+                    add_cover = ui.add(egui::Label::new(RichText::new("🖼 Add cover").size(14.0).color(p.faint)).sense(Sense::click())).clicked();
+                }
+                r
+            })
+            .inner;
         if r.clicked() {
             self.apply(Act::Emoji(EmojiTarget::Page(cur.into()), r.rect.left_bottom() + vec2(0.0, 4.0)));
+        }
+        if add_cover {
+            if let Some(name) = self.pick_image() {
+                self.ws.pages.get_mut(cur).unwrap().cover = Some(name);
+                self.touch();
+            }
         }
         let mut title = std::mem::take(&mut self.ws.pages.get_mut(cur).unwrap().title);
         let id = title_id();
@@ -641,6 +672,10 @@ impl App {
         } else {
             self.ws.pages.get_mut(cur).unwrap().title = title;
         }
+        if let Some(dbid) = self.ws.row_db(cur) {
+            ui.add_space(6.0);
+            self.row_props_ui(ui, p, &dbid, cur);
+        }
     }
 
     fn blocks_ui(&mut self, ui: &mut Ui, p: &Pal, cur: &str) {
@@ -659,8 +694,12 @@ impl App {
         let mut changed = false;
         let mut toolbar: Option<(String, Pos2, (usize, usize))> = None;
         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+        let hidden = model::hidden_blocks(&blocks);
 
         for (i, b) in blocks.iter_mut().enumerate() {
+            if hidden[i] {
+                continue;
+            }
             let gap = match b.kind {
                 Kind::H1 => 18.0,
                 Kind::H2 => 12.0,
@@ -696,6 +735,15 @@ impl App {
                 }
 
                 match b.kind {
+                    Kind::Table => self.table_block(ui, p, b, &mut changed),
+                    Kind::Image => self.image_block(ui, p, b, &mut changed),
+                    Kind::Database => {
+                        let dbid = b.page.clone().unwrap_or_default();
+                        ui.vertical(|ui| {
+                            ui.set_width(ui.available_width());
+                            self.db_view(ui, p, &dbid, true);
+                        });
+                    }
                     Kind::Divider => {
                         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
                         ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, p.border));
@@ -742,7 +790,8 @@ impl App {
                     let x = ui.min_rect().x_range();
                     ctx.layer_painter(egui::LayerId::new(Order::Foreground, Id::unique("dropline")))
                         .hline(x, y, Stroke::new(3.0, p.accent.gamma_multiply(0.6)));
-                    self.drag = Some((did.clone(), Some(to)));
+                    let to_block = rects.get(to).and_then(|(id, _)| blocks.iter().position(|b| b.id == *id)).unwrap_or(blocks.len());
+                    self.drag = Some((did.clone(), Some(to_block)));
                 }
             }
             if ctx.input(|i| !i.pointer.any_down()) {
@@ -844,6 +893,18 @@ impl App {
             }
             Kind::Quote => {
                 ui.add_space(16.0);
+            }
+            Kind::Toggle => {
+                let (r, resp) = ui.allocate_exact_size(vec2(26.0, base.line), Sense::click());
+                let c = pos2(r.center().x, r.top() + first_line_mid);
+                if resp.hovered() {
+                    ui.painter().rect_filled(Rect::from_center_size(c, vec2(22.0, 22.0)), 4.0, p.hover);
+                }
+                ui.painter().text(c, Align2::CENTER_CENTER, if b.open { "▾" } else { "▸" }, FontId::proportional(16.0), p.text);
+                if resp.clicked() {
+                    b.open = !b.open;
+                    self.touch();
+                }
             }
             _ => {}
         }
@@ -952,12 +1013,16 @@ impl App {
                 }
             }
         }
-        // Ctrl+click opens links.
-        if resp.clicked() && ui.input(|i| i.modifiers.command) {
+        // Links open with Ctrl+click, or a plain click on a line that wasn't being edited.
+        if resp.clicked() && (ui.input(|i| i.modifiers.command) || !focused) {
             if let Some(c) = cursor {
                 let byte = char_to_byte(&b.text, c);
-                if let Some(sp) = model::parse_inline(&b.text).iter().find(|s| s.url.is_some() && s.start <= byte && byte <= s.end) {
-                    open_url(sp.url.as_deref().unwrap());
+                if let Some(sp) = model::parse_inline(&b.text).iter().find(|s| s.url.is_some() && s.start <= byte && byte < s.end) {
+                    let url = sp.url.clone().unwrap();
+                    match url.strip_prefix("nation:") {
+                        Some(id) => acts.push(Act::OpenPage(id.to_string())),
+                        None => open_url(&url),
+                    }
                 }
             }
         }
@@ -996,7 +1061,7 @@ impl App {
                 }
                 ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                     for (k, kind) in items.iter().enumerate() {
-                        let t = TYPES.iter().find(|t| t.kind == *kind).unwrap();
+                        let t = &TYPES[*kind];
                         let r = menu_row(ui, p, t.glyph, t.name, Some(t.desc), k == sel, false, false);
                         if k == sel {
                             r.scroll_to_me(None);
@@ -1087,6 +1152,9 @@ impl App {
                 self.touch();
             }
         }
+        if let Some(r) = self.db_popups(ctx, p) {
+            add(r);
+        }
         self.popup_rect = rect;
 
         // Formatting toolbar for selected text. Buttons act on press, before the click takes
@@ -1137,7 +1205,7 @@ impl App {
         let resp = egui::Modal::new(Id::unique("modal")).backdrop_color(Color32::from_black_alpha(110)).show(ctx, |ui| {
             ui.set_width(560.0);
             match &mut modal {
-                Modal::Search { q, sel, moving, opened } => {
+                Modal::Search { q, sel, moving, link, opened } => {
                     // Build the result list.
                     enum Res {
                         Top,
@@ -1190,7 +1258,7 @@ impl App {
                     let enter = take(ctx, Key::Enter, false, false);
                     *sel = (*sel).min(list.len().saturating_sub(1));
 
-                    let hint = if moving.is_some() { "Move page to…" } else { "Search pages…" };
+                    let hint = if moving.is_some() { "Move page to…" } else if link.is_some() { "Link to page…" } else { "Search pages…" };
                     let te = TextEdit::singleline(q)
                         .hint_text(RichText::new(hint).color(p.faint).size(17.0))
                         .font(FontId::proportional(17.0))
@@ -1241,9 +1309,10 @@ impl App {
                                     let first = a.ws.pages[&id].blocks[0].id.clone();
                                     a.focus_block(&first, 0);
                                 }),
-                                Res::Page(id, _) => match moving {
-                                    Some(m) => Box::new(move |a: &mut App| a.move_page(&m, Some(id))),
-                                    None => Box::new(move |a: &mut App| a.open_page(&id)),
+                                Res::Page(id, _) => match (moving, link.clone()) {
+                                    (Some(m), _) => Box::new(move |a: &mut App| a.move_page(&m, Some(id))),
+                                    (None, Some((block, at))) => Box::new(move |a: &mut App| a.insert_page_link(&block, at, &id)),
+                                    (None, None) => Box::new(move |a: &mut App| a.open_page(&id)),
                                 },
                             });
                         }

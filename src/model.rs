@@ -23,6 +23,14 @@ pub enum Kind {
     Code,
     Divider,
     Page,
+    /// Collapsible: hides the indented blocks under it when closed.
+    Toggle,
+    /// A simple grid of text cells (`Block::rows`; the first row is the header).
+    Table,
+    /// An image file (`Block::src`, relative to the data folder's `assets`).
+    Image,
+    /// An inline database: shows the database page `Block::page` in place.
+    Database,
     /// Plain text. Also used for any type this version doesn't know.
     #[default]
     #[serde(other)]
@@ -31,7 +39,7 @@ pub enum Kind {
 
 impl Kind {
     pub fn is_text(self) -> bool {
-        !matches!(self, Kind::Divider | Kind::Page)
+        !matches!(self, Kind::Divider | Kind::Page | Kind::Table | Kind::Image | Kind::Database)
     }
     /// List-like blocks continue onto the next line when you press Enter.
     pub fn continues(self) -> bool {
@@ -47,6 +55,10 @@ pub struct TypeInfo {
     pub keywords: &'static str,
 }
 
+/// Extra slash-menu entries that aren't a block type of their own.
+pub const FULL_PAGE_DB: &str = "Database – full page";
+pub const LINK_TO_PAGE: &str = "Link to page";
+
 pub const TYPES: &[TypeInfo] = &[
     TypeInfo { kind: Kind::P, name: "Text", glyph: "Aa", desc: "Plain text", keywords: "text paragraph plain" },
     TypeInfo { kind: Kind::H1, name: "Heading 1", glyph: "H1", desc: "Big section heading", keywords: "heading title h1" },
@@ -59,7 +71,13 @@ pub const TYPES: &[TypeInfo] = &[
     TypeInfo { kind: Kind::Callout, name: "Callout", glyph: "💡", desc: "Make writing stand out", keywords: "callout note info tip" },
     TypeInfo { kind: Kind::Code, name: "Code", glyph: "</>", desc: "Capture a code snippet", keywords: "code snippet pre" },
     TypeInfo { kind: Kind::Divider, name: "Divider", glyph: "—", desc: "Visually divide blocks", keywords: "divider line hr separator" },
-    TypeInfo { kind: Kind::Page, name: "Page", glyph: "📄", desc: "Embed a sub-page inside this page", keywords: "page subpage link" },
+    TypeInfo { kind: Kind::Page, name: "Page", glyph: "📄", desc: "Embed a sub-page inside this page", keywords: "page subpage" },
+    TypeInfo { kind: Kind::Toggle, name: "Toggle list", glyph: "▸", desc: "Hide content inside a toggle", keywords: "toggle collapse fold details" },
+    TypeInfo { kind: Kind::Table, name: "Table", glyph: "⊞", desc: "A simple table of text", keywords: "table grid simple" },
+    TypeInfo { kind: Kind::Image, name: "Image", glyph: "🖼", desc: "Add an image from your computer", keywords: "image picture photo media" },
+    TypeInfo { kind: Kind::Database, name: "Database – inline", glyph: "▦", desc: "A table, board or calendar in this page", keywords: "database table board calendar inline" },
+    TypeInfo { kind: Kind::Page, name: FULL_PAGE_DB, glyph: "▤", desc: "A database on its own page", keywords: "database full page table board" },
+    TypeInfo { kind: Kind::P, name: LINK_TO_PAGE, glyph: "↗", desc: "Link to another page", keywords: "link mention page reference @" },
 ];
 
 fn is_false(b: &bool) -> bool {
@@ -87,6 +105,15 @@ pub struct Block {
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<String>,
+    /// Toggle: expanded.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub open: bool,
+    /// Table: rows of cells (first row is the header).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<Vec<String>>,
+    /// Image: file name inside the `assets` folder (or an absolute path / URL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src: Option<String>,
 }
 
 impl Block {
@@ -112,6 +139,15 @@ pub struct Page {
     pub updated: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trashed: Option<u64>,
+    /// Set when this page is a database (its children are the rows).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub db: Option<crate::db::Database>,
+    /// Property values when this page is a database row (property id → value).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub props: std::collections::BTreeMap<String, crate::db::Value>,
+    /// Cover image file (in `assets`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -149,6 +185,11 @@ pub fn data_dir() -> PathBuf {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("nation")
+}
+
+/// Where images and other files added to pages are kept.
+pub fn assets_dir() -> PathBuf {
+    data_dir().join("assets")
 }
 
 impl Workspace {
@@ -260,6 +301,40 @@ impl Workspace {
         id
     }
 
+    /// A new database page (with a default "Tags" property and a table view).
+    pub fn new_database(&mut self, parent: Option<&str>, title: &str) -> String {
+        let id = self.new_page(parent, title);
+        let p = self.pages.get_mut(&id).unwrap();
+        p.db = Some(crate::db::Database::new());
+        p.blocks.clear();
+        id
+    }
+
+    /// A new row in a database.
+    pub fn new_row(&mut self, db: &str, title: &str) -> String {
+        let id = self.new_page(Some(db), title);
+        self.pages.get_mut(&id).unwrap().blocks = vec![Block::new(Kind::P, "")];
+        id
+    }
+
+    pub fn is_db(&self, id: &str) -> bool {
+        self.pages.get(id).is_some_and(|p| p.db.is_some())
+    }
+
+    /// The database this page is a row of, if any.
+    pub fn row_db(&self, id: &str) -> Option<String> {
+        let parent = self.pages.get(id)?.parent.clone()?;
+        self.is_db(&parent).then_some(parent)
+    }
+
+    /// A database's rows (not in the Trash), in their stored order.
+    pub fn rows(&self, db: &str) -> Vec<String> {
+        self.pages
+            .get(db)
+            .map(|p| p.children.iter().filter(|c| self.pages.get(*c).is_some_and(|r| r.trashed.is_none())).cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub fn title_of(&self, id: &str) -> String {
         match self.pages.get(id) {
             Some(p) if !p.title.trim().is_empty() => p.title.clone(),
@@ -271,6 +346,7 @@ impl Workspace {
     pub fn icon_of(&self, id: &str) -> String {
         match self.pages.get(id) {
             Some(p) if !p.icon.is_empty() => p.icon.clone(),
+            Some(p) if p.db.is_some() => "🗂".into(),
             _ => "📄".into(),
         }
     }
@@ -607,6 +683,26 @@ pub fn md_line(line: &str) -> Block {
     b(Kind::P, l)
 }
 
+/// Which blocks are hidden inside a closed toggle (the indented blocks after it).
+pub fn hidden_blocks(blocks: &[Block]) -> Vec<bool> {
+    let mut out = Vec::with_capacity(blocks.len());
+    let mut closed: Option<u8> = None;
+    for b in blocks {
+        if let Some(ci) = closed {
+            if b.indent > ci {
+                out.push(true);
+                continue;
+            }
+            closed = None;
+        }
+        out.push(false);
+        if b.kind == Kind::Toggle && !b.open {
+            closed = Some(b.indent);
+        }
+    }
+    out
+}
+
 pub fn numbering(blocks: &[Block]) -> Vec<usize> {
     let mut last: Vec<Option<Kind>> = vec![];
     let mut cnt: Vec<usize> = vec![];
@@ -651,12 +747,41 @@ pub fn to_markdown(ws: &Workspace, p: &Page) -> String {
             Kind::Code => format!("```\n{t}\n```"),
             Kind::Divider => "---".into(),
             Kind::Page => format!("[{}]()", b.page.as_deref().map(|x| ws.title_of(x)).unwrap_or_default()),
+            Kind::Toggle => format!("- {t}"),
+            Kind::Image => format!("![]({})", b.src.as_deref().unwrap_or("")),
+            Kind::Table => {
+                let mut md = String::new();
+                for (r, row) in b.rows.iter().enumerate() {
+                    md.push_str(&format!("| {} |\n", row.join(" | ")));
+                    if r == 0 {
+                        md.push_str(&format!("|{}\n", " --- |".repeat(row.len().max(1))));
+                    }
+                }
+                md.trim_end().to_string()
+            }
+            Kind::Database => match b.page.as_deref() {
+                Some(dbid) if ws.is_db(dbid) => db_markdown(ws, dbid),
+                _ => String::new(),
+            },
         };
         out.push_str(&pad);
         out.push_str(&line);
         out.push('\n');
     }
     out
+}
+
+/// A database as a Markdown table (title + every property).
+pub fn db_markdown(ws: &Workspace, dbid: &str) -> String {
+    let Some(db) = ws.pages.get(dbid).and_then(|p| p.db.as_ref()) else { return String::new() };
+    let titles = |id: &str| ws.title_of(id);
+    let mut md = format!("**{}**\n\n| Name | {} |\n|{}\n", ws.title_of(dbid), db.props.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(" | "), " --- |".repeat(db.props.len() + 1));
+    for r in ws.rows(dbid) {
+        let row = &ws.pages[&r];
+        let cells: Vec<String> = db.props.iter().map(|p| crate::db::value_text(row.props.get(&p.id), &titles).replace('|', "/")).collect();
+        md.push_str(&format!("| {} | {} |\n", ws.title_of(&r), cells.join(" | ")));
+    }
+    md.trim_end().to_string()
 }
 
 #[cfg(test)]

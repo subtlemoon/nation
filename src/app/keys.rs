@@ -35,7 +35,7 @@ impl App {
     pub(super) fn toggle_search(&mut self) {
         self.modal = match self.modal {
             Some(Modal::Search { .. }) => None,
-            _ => Some(Modal::Search { q: String::new(), sel: 0, moving: None, opened: true }),
+            _ => Some(Modal::Search { q: String::new(), sel: 0, moving: None, link: None, opened: true }),
         };
         self.close_popups();
     }
@@ -51,17 +51,21 @@ impl App {
         Some(b.text.chars().skip(sl.at + 1).take(cur - sl.at - 1).collect())
     }
 
-    pub(super) fn slash_items(&self) -> Vec<Kind> {
+    /// Matching slash-menu entries, as indices into `TYPES`.
+    pub(super) fn slash_items(&self) -> Vec<usize> {
         let q = self.slash_query().unwrap_or_default().to_lowercase();
         let q = q.trim();
         TYPES
             .iter()
-            .filter(|t| q.is_empty() || t.name.to_lowercase().contains(q) || t.keywords.contains(q))
-            .map(|t| t.kind)
+            .enumerate()
+            .filter(|(_, t)| q.is_empty() || t.name.to_lowercase().contains(q) || t.keywords.contains(q))
+            .map(|(i, _)| i)
             .collect()
     }
 
-    pub(super) fn apply_slash(&mut self, kind: Kind) {
+    pub(super) fn apply_slash(&mut self, t: usize) {
+        let info = &TYPES[t];
+        let (kind, name) = (info.kind, info.name);
         let Some(sl) = self.slash.take() else { return };
         let Some(i) = self.bidx(&sl.block) else { return };
         let (c, _) = self.cursor_of(&sl.block).unwrap_or((sl.at + 1, sl.at + 1));
@@ -73,8 +77,12 @@ impl App {
         }
         let has_text = !b.text.trim().is_empty();
         let (indent, id) = (b.indent, b.id.clone());
+        if name == model::LINK_TO_PAGE {
+            self.modal = Some(Modal::Search { q: String::new(), sel: 0, moving: None, link: Some((id, sl.at)), opened: true });
+            return;
+        }
         if !kind.is_text() {
-            return self.insert_special(i, kind);
+            return self.insert_special(i, kind, name == model::FULL_PAGE_DB);
         }
         if has_text {
             let mut nb = Block::new(kind, "");
@@ -233,7 +241,22 @@ impl App {
                 self.touch();
                 return self.focus_block(&id, 0);
             }
-            let nt = if b.kind.continues() { b.kind } else { Kind::P };
+            // Enter at the end of a toggle: open → first line inside it; closed → next toggle after it.
+            if b.kind == Kind::Toggle && len > 0 && collapsed && a == len {
+                let mut nb = Block::new(if b.open { Kind::P } else { Kind::Toggle }, "");
+                let at = if b.open {
+                    nb.indent = b.indent + 1;
+                    i + 1
+                } else {
+                    nb.indent = b.indent;
+                    (i + 1..blocks.len()).find(|k| blocks[*k].indent <= b.indent).unwrap_or(blocks.len())
+                };
+                let nid = nb.id.clone();
+                blocks.insert(at, nb);
+                self.touch();
+                return self.focus_block(&nid, 0);
+            }
+            let nt = if b.kind.continues() || b.kind == Kind::Toggle { b.kind } else { Kind::P };
             let mut nb = Block::new(nt, "");
             nb.indent = b.indent;
             if collapsed && a == 0 && len > 0 {
@@ -336,8 +359,10 @@ impl App {
             }
             _ => (true, true),
         };
-        let prev_id = (i > 0).then(|| self.blocks()[i - 1].clone());
-        let next_id = self.blocks().get(i + 1).cloned();
+        // Skip blocks hidden inside closed toggles.
+        let hidden = model::hidden_blocks(self.blocks());
+        let prev_id = (0..i).rev().find(|k| !hidden[*k]).map(|k| self.blocks()[k].clone());
+        let next_id = (i + 1..n_blocks).find(|k| !hidden[*k]).map(|k| self.blocks()[k].clone());
         let go = |s: &mut Self, blk: Option<Block>, end: bool| {
             if let Some(t) = blk {
                 if t.kind.is_text() {
